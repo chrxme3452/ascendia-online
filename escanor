@@ -1,7 +1,7 @@
 -- =====================================================================
---  AUTO ESCANOR - DEFINITIVO V2 (MOVIMENTI LEGIT + DEMON MARK SMART)
+--  AUTO ESCANOR - DEFINITIVO V3 (LEGIT + DEMON MARK SMART + ZERO LAG)
 --  Carica su GitHub e avvia con:
---  loadstring(game:HttpGet("TUO_LINK_RAW_GITHUB"))()
+--  loadstring(game:HttpGet("https://raw.githubusercontent.com/chrxme3452/ascendia-online/refs/heads/main/escanor"))()
 -- =====================================================================
 if not game:IsLoaded() then
 	game.Loaded:Wait()
@@ -45,18 +45,18 @@ for _, url in ipairs({
 	end
 end
 if not Rayfield then
-	warn("[Auto Arma] Impossibile caricare Rayfield.")
+	warn("[Auto Escanor] Impossibile caricare Rayfield.")
 	return
 end
 
 local Window = Rayfield:CreateWindow({
-	Name = "Auto Escanor - Legit V2",
+	Name = "Auto Escanor - Legit V3",
 	LoadingTitle = "Loading...",
-	LoadingSubtitle = "Legit Mode V2",
+	LoadingSubtitle = "Legit Mode V3",
 	ConfigurationSaving = {
 		Enabled = true,
 		FolderName = "RayConfig",
-		FileName = "AutoEscanorV2",
+		FileName = "AutoEscanorV3",
 	},
 	Discord = { Enabled = false },
 	KeySystem = false,
@@ -103,14 +103,15 @@ local Cfg = {
 	WaitSpot = nil,
 	
 	-- Demon Mark Smart
-	RespawnOverride = 0,          -- 0 = impara da solo
-	PreMarkMin = 1.2,             -- Anticipo minimo prima dello spawn
-	PreMarkMax = 2.8,             -- Anticipo massimo prima dello spawn
-	DemonOffMin = 1.0,            -- Ritardo minimo spegnimento dopo morte
-	DemonOffMax = 2.4,            -- Ritardo massimo spegnimento dopo morte
-	AvoidSpawnSplash = false,     -- Evita splash iniziale
-	SplashSafeDist = 12,          -- Distanza sicurezza splash
-	SplashWaitSec = 1.8,          -- Tempo attesa splash
+	RespawnOverride = 0,
+	PreMarkMin = 1.2,
+	PreMarkMax = 2.8,
+	DemonOffMin = 1.0,
+	DemonOffMax = 2.4,
+	AvoidSpawnSplash = false,
+	SplashSafeDist = 12,
+	SplashWaitSec = 1.8,
+	DemonMarkDuration = 30,
 	
 	-- Input
 	UseVirtualUser = true,
@@ -142,6 +143,7 @@ local State = {
 	DemonMarkMob = nil,
 	DemonMarkOffAt = 0,
 	PreMarkDone = false,
+	DemonMarkActiveUntil = 0,
 	
 	-- Target
 	LockedMob = nil,
@@ -202,7 +204,7 @@ local BYTES = {
 	},
 }
 
--- Solo DemonClap e Hellblaze (FrostBreath esclusa)
+-- Solo DemonClap e Hellblaze (FrostBreath esclusa dal progetto)
 local SKILLS = { "DemonClap", "Hellblaze" }
 
 -- ---------------------------------------------------------------------
@@ -310,6 +312,27 @@ local function stripUuid(name)
 	return (string.gsub(name, "%-%x+%-%x+%-%x+%-%x+%-%x+$", ""))
 end
 
+-- Verifica reale stato Demon Mark dal character (attributi/buff)
+local function isDemonMarkActiveReal()
+	local char = getCharacter()
+	if not char then return false end
+	-- Controllo attributi comuni
+	if char:GetAttribute("DemonMark") or char:GetAttribute("DemonMarkActive") then
+		return true
+	end
+	-- Controllo buff/effetto visivo sul character
+	for _, child in ipairs(char:GetChildren()) do
+		if child:IsA("Folder") and (child.Name:find("Demon") or child.Name:find("Mark")) then
+			return true
+		end
+		if child:IsA("ParticleEmitter") and child.Name:find("Demon") then
+			return true
+		end
+	end
+	-- Fallback: stato interno (se non troviamo attributi, fidati dello stato interno)
+	return State.DemonMark
+end
+
 -- Ricerca mob in un container specifico
 local function searchMobIn(container, myChar, myPos, filter, maxDist)
 	local list = (container == workspace) and container:GetDescendants() or container:GetChildren()
@@ -331,7 +354,7 @@ local function searchMobIn(container, myChar, myPos, filter, maxDist)
 	return bestMob, bestRoot
 end
 
--- Scanner centralizzato ogni 0.2s (evita GetDescendants a 60 FPS)
+-- Scanner centralizzato ogni 0.2s (zero lag)
 task.spawn(function()
 	while State.Alive do
 		pcall(function()
@@ -347,12 +370,10 @@ task.spawn(function()
 			local filter = string.lower(Cfg.TargetFilter or "")
 			local bestMob, bestRoot = nil, nil
 			
-			-- Prima cerca nella cartella cached (più veloce)
 			if State.MobFolder and State.MobFolder.Parent and State.MobFolder ~= workspace then
 				bestMob, bestRoot = searchMobIn(State.MobFolder, myChar, myPos, filter, Cfg.MaxDistance)
 			end
 			
-			-- Se non trovato, cerca in tutto il workspace
 			if not bestMob then
 				bestMob, bestRoot = searchMobIn(workspace, myChar, myPos, filter, Cfg.MaxDistance)
 				if bestMob and bestMob.Parent and bestMob.Parent ~= workspace then
@@ -423,7 +444,8 @@ local function scanNearby(maxDist, includeRemotes)
 	end
 	
 	if includeRemotes then
-		lines[#lines + 1] = "\nNetRayRemotes:"
+		lines[#lines + 1] = ""
+		lines[#lines + 1] = "NetRayRemotes:"
 		local nr = ReplicatedStorage:FindFirstChild("NetRayRemotes")
 		if nr then
 			for _, c in ipairs(nr:GetChildren()) do
@@ -450,6 +472,9 @@ local function setDemonMark(active)
 		return
 	end
 	State.DemonMark = active
+	if active then
+		State.DemonMarkActiveUntil = os.clock() + Cfg.DemonMarkDuration
+	end
 	invokeNetRay("CastSkill_RF", active and BYTES.DemonMarkOn or BYTES.DemonMarkOff)
 end
 
@@ -462,7 +487,7 @@ local function startLoop(key, interval, step)
 				return State.Alive and State.Running[key] == id
 			end)
 			if not ok then
-				warn("[Auto Arma] " .. key .. ": " .. tostring(err))
+				warn("[Auto Escanor] " .. key .. ": " .. tostring(err))
 			end
 			task.wait(type(interval) == "function" and interval() or interval)
 		end
@@ -579,7 +604,7 @@ MainTab:CreateButton({
 
 MainTab:CreateSection("Movimento e Combattimento")
 
--- Movimento Legit (camminata naturale + sprint + dash + offset + anti-splash)
+-- Movimento Legit
 loopToggle(MainTab, "Movimento Legit (corsa + dash + offset)", "LegitMove", function()
 	return randRange(0.10, 0.16)
 end, function()
@@ -595,7 +620,6 @@ end, function()
 	local hum = getHumanoid()
 	local mob, mRoot, mobDist = getTarget()
 	
-	-- Se in dash, aspetta
 	if now < State.DashingUntil then
 		State.MoveState = "Dash in corso"
 		return
@@ -605,7 +629,6 @@ end, function()
 		State.WasInRange = false
 		setSprint(false)
 		
-		-- Torna al punto attesa o preparati allo spawn
 		local waitPos = Cfg.WaitSpot
 		local rTime = getRespawnDuration()
 		local timeLeft = (rTime and State.LastKillAt > 0) and ((State.LastKillAt + rTime) - now) or math.huge
@@ -632,12 +655,10 @@ end, function()
 	local dz = hrp.Position.Z - mRoot.Position.Z
 	local flatDist = math.sqrt(dx * dx + dz * dz)
 	
-	-- Se attivo Evita Splash allo spawn: stai a ~12 studs per i primi 1.8s
 	local inSpawnSplash = Cfg.AvoidSpawnSplash and State.LastSpawnAt > 0 and (now - State.LastSpawnAt) < Cfg.SplashWaitSec
 	local desiredMin = inSpawnSplash and (Cfg.SplashSafeDist - 1) or Cfg.CombatMinDist
 	local desiredMax = inSpawnSplash and (Cfg.SplashSafeDist + 1.5) or Cfg.CombatMaxDist
 	
-	-- Aggiorna obiettivo strafe
 	if now >= State.NextStrafeAt or State.GoalAngle == 0 or inSpawnSplash then
 		State.NextStrafeAt = now + randRange(3.0, 6.2)
 		State.GoalDist = randRange(desiredMin, desiredMax)
@@ -654,7 +675,6 @@ end, function()
 	local goalPos = Vector3.new(goalX, hrp.Position.Y, goalZ)
 	local gapToGoal = (Vector3.new(hrp.Position.X, 0, hrp.Position.Z) - Vector3.new(goalX, 0, goalZ)).Magnitude
 	
-	-- Rileva sbalzo
 	if mobDist <= Cfg.CombatMaxDist + 3 then
 		State.WasInRange = true
 	elseif State.WasInRange and mobDist > Cfg.KnockbackDist and not inSpawnSplash then
@@ -667,13 +687,12 @@ end, function()
 		return
 	end
 	
-	-- Movimento verso il boss
 	if not inSpawnSplash and mobDist > Cfg.KnockbackDist then
 		hum.AutoRotate = true
 		if now >= State.NextDashAt and math.random() < Cfg.DashChance then
 			State.MoveState = "Dash verso il boss"
 			State.NextDashAt = now + randRange(Cfg.DashMinCd, Cfg.DashMaxCd)
-			State.DashingUntil = now + 0.35  -- Pausa recupero dopo dash
+			State.DashingUntil = now + 0.35
 			
 			local lookAt = Vector3.new(mRoot.Position.X, hrp.Position.Y, mRoot.Position.Z)
 			if (lookAt - hrp.Position).Magnitude > 0.2 then
@@ -688,7 +707,6 @@ end, function()
 		
 		hum:MoveTo(goalPos)
 		
-		-- Salto se incastrato
 		local hVel = Vector3.new(hrp.AssemblyLinearVelocity.X, 0, hrp.AssemblyLinearVelocity.Z).Magnitude
 		if hVel < 2.5 then
 			State.StuckTimer = State.StuckTimer + 0.13
@@ -726,7 +744,6 @@ end, function(val)
 		return
 	end
 	
-	-- Rotazione fluida verso il boss
 	State.RotConn = RunService.Heartbeat:Connect(function(dt)
 		if not State.Alive or not isPlayerAlive() then
 			return
@@ -750,7 +767,7 @@ end, function(val)
 	end)
 end)
 
--- Auto KiLock (solo su nuovo nemico o refresh lento)
+-- Auto KiLock
 loopToggle(MainTab, "Auto KiLock (CastSkill_RF)", "AutoKiLock", 0.3, function()
 	if not isPlayerAlive() then
 		State.LockedMob = nil
@@ -784,7 +801,7 @@ end, function()
 	invokeNetRay("WeaponRequest_RF", BYTES.Equip)
 end)
 
--- Auto Demon Mark (trasformazione: anticipo sullo spawn + ritardo voluto alla morte)
+-- Auto Demon Mark (smart: anticipo spawn + ritardo morte + verifica reale)
 loopToggle(MainTab, "Auto Demon Mark (anticipo spawn + ritardo morte)", "AutoDemonMark", 0.2, function(isActive)
 	local now = os.clock()
 	
@@ -795,11 +812,18 @@ loopToggle(MainTab, "Auto Demon Mark (anticipo spawn + ritardo morte)", "AutoDem
 		return
 	end
 	
+	-- Verifica reale: se Demon Mark e' scaduta da sola, riattivala
+	if State.DemonMark and now >= State.DemonMarkActiveUntil then
+		local realActive = isDemonMarkActiveReal()
+		if not realActive then
+			State.DemonMark = false
+		end
+	end
+	
 	local mob, mRoot = getTarget()
 	
 	if mob then
 		if mob ~= State.DemonMarkMob then
-			-- Nuovo boss appena spawnato
 			if State.LastKillAt > 0 then
 				local gap = now - State.LastKillAt
 				if gap > 3 and gap < 300 then
@@ -824,7 +848,6 @@ loopToggle(MainTab, "Auto Demon Mark (anticipo spawn + ritardo morte)", "AutoDem
 		end
 	else
 		if State.DemonMarkMob ~= nil then
-			-- Boss appena morto: programma lo spegnimento con ritardo naturale
 			State.KillCount = State.KillCount + 1
 			State.LastKillAt = now
 			State.DemonMarkMob = nil
@@ -837,7 +860,6 @@ loopToggle(MainTab, "Auto Demon Mark (anticipo spawn + ritardo morte)", "AutoDem
 			setDemonMark(false)
 		end
 		
-		-- Anticipo spawn se conosciamo il tempo di respawn
 		local rTime = getRespawnDuration()
 		if rTime and State.LastKillAt > 0 and not State.PreMarkDone and rTime > (Cfg.DemonOffMax + Cfg.PreMarkMax + 1.5) then
 			local timeLeft = (State.LastKillAt + rTime) - now
@@ -872,7 +894,6 @@ end, function(isActive)
 		local mNow, _, dNow = getTarget()
 		if not mNow or dNow > Cfg.SkillRange then break end
 		
-		-- Pausa M1 durante il cast
 		State.CastingUntil = os.clock() + 0.35
 		invokeNetRay("CastSkill_RF", BYTES.CastPrefix, skillName)
 		task.wait(randRange(0.24, 0.38))
@@ -885,14 +906,13 @@ loopToggle(MainTab, "Auto Attacco continuo (solo vicino)", "AutoAttack", functio
 	if State.ComboHits >= State.ComboTarget then
 		State.ComboHits = 0
 		State.ComboTarget = math.random(5, 8)
-		return randRange(0.28, 0.44)  -- Micro-pausa naturale
+		return randRange(0.28, 0.44)
 	end
 	return randRange(Cfg.AttackInterval, Cfg.AttackInterval + 0.06)
 end, function()
 	if not isPlayerAlive() then return end
 	local now = os.clock()
 	
-	-- Non attaccare durante cast skill o dash
 	if now < State.CastingUntil or now < State.DashingUntil then
 		return
 	end
@@ -1077,6 +1097,18 @@ SettingsTab:CreateInput({
 	end,
 })
 
+SettingsTab:CreateInput({
+	Name = "Durata Demon Mark (secondi, per verifica reale)",
+	CurrentValue = tostring(Cfg.DemonMarkDuration),
+	PlaceholderText = "30",
+	RemoveTextAfterFocusLost = false,
+	Flag = "DemonMarkDuration",
+	Callback = function(Text)
+		local n = tonumber(Text)
+		if n and n >= 10 then Cfg.DemonMarkDuration = n end
+	end,
+})
+
 SettingsTab:CreateSection("Velocita', Skill e Attacco")
 
 SettingsTab:CreateInput({
@@ -1226,5 +1258,5 @@ GENV.__AutoArma = {
 	end,
 }
 
-print("[Auto Arma Legit V2] Caricato correttamente.")
-toast("Auto Arma Legit V2", "Caricato correttamente!")
+print("[Auto Escanor Legit V3] Caricato correttamente.")
+toast("Auto Escanor Legit V3", "Caricato correttamente!")
