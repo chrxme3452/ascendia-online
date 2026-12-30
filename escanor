@@ -1,26 +1,22 @@
 -- =====================================================================
---  AUTO ESCA / ARMA - DEFINITIVO (MOVIMENTI LEGIT)
+--  AUTO ESCANOR - DEFINITIVO V2 (MOVIMENTI LEGIT + DEMON MARK SMART)
 --  Carica su GitHub e avvia con:
 --  loadstring(game:HttpGet("TUO_LINK_RAW_GITHUB"))()
 -- =====================================================================
-
 if not game:IsLoaded() then
-    game.Loaded:Wait()
+	game.Loaded:Wait()
 end
-
 local Players = game:GetService("Players")
 while not Players.LocalPlayer do
-    task.wait()
+	task.wait()
 end
-
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local LocalPlayer = Players.LocalPlayer
-
 local VirtualUser = nil
 pcall(function()
-    VirtualUser = game:GetService("VirtualUser")
+	VirtualUser = game:GetService("VirtualUser")
 end)
 
 -- ---------------------------------------------------------------------
@@ -28,7 +24,7 @@ end)
 -- ---------------------------------------------------------------------
 local GENV = (type(getgenv) == "function" and getgenv()) or _G
 if type(GENV.__AutoArma) == "table" and type(GENV.__AutoArma.Stop) == "function" then
-    pcall(GENV.__AutoArma.Stop)
+	pcall(GENV.__AutoArma.Stop)
 end
 GENV.__AutoArma = nil
 
@@ -37,33 +33,33 @@ GENV.__AutoArma = nil
 -- ---------------------------------------------------------------------
 local Rayfield = nil
 for _, url in ipairs({
-    "https://sirius.menu/rayfield",
-    "https://raw.githubusercontent.com/SiriusSoftwareLtd/Rayfield/main/source.lua",
+	"https://sirius.menu/rayfield",
+	"https://raw.githubusercontent.com/SiriusSoftwareLtd/Rayfield/main/source.lua",
 }) do
-    local ok, result = pcall(function()
-        return loadstring(game:HttpGet(url))()
-    end)
-    if ok and type(result) == "table" then
-        Rayfield = result
-        break
-    end
+	local ok, result = pcall(function()
+		return loadstring(game:HttpGet(url))()
+	end)
+	if ok and type(result) == "table" then
+		Rayfield = result
+		break
+	end
 end
 if not Rayfield then
-    warn("[Auto Arma] Impossibile caricare Rayfield.")
-    return
+	warn("[Auto Arma] Impossibile caricare Rayfield.")
+	return
 end
 
 local Window = Rayfield:CreateWindow({
-    Name = "Auto Arma - Legit",
-    LoadingTitle = "Loading...",
-    LoadingSubtitle = "Legit Mode",
-    ConfigurationSaving = {
-        Enabled = true,
-        FolderName = "RayConfig",
-        FileName = "AutoArmaLegit",
-    },
-    Discord = { Enabled = false },
-    KeySystem = false,
+	Name = "Auto Escanor - Legit V2",
+	LoadingTitle = "Loading...",
+	LoadingSubtitle = "Legit Mode V2",
+	ConfigurationSaving = {
+		Enabled = true,
+		FolderName = "RayConfig",
+		FileName = "AutoEscanorV2",
+	},
+	Discord = { Enabled = false },
+	KeySystem = false,
 })
 
 local MainTab = Window:CreateTab("Combat", 4483362458)
@@ -71,361 +67,470 @@ local SettingsTab = Window:CreateTab("Impostazioni", 4483362458)
 local DebugTab = Window:CreateTab("Debug", 4483362458)
 
 -- ---------------------------------------------------------------------
--- Configurazione e pacchetti NetRay (da Cobalt)
+-- Configurazione
 -- ---------------------------------------------------------------------
 local Cfg = {
-    TargetFilter = "Escanor",
-    MaxDistance = 400,
-    CombatMinDist = 4.6,
-    CombatMaxDist = 7.2,
-    StepBackDist = 3.5,
-    KnockbackDist = 12.5,
-    AttackRange = 13.5,
-    SkillRange = 24,
-    TurnSpeed = 10,
-
-    AttackInterval = 0.16,
-    EquipInterval = 2.5,
-    LockRefresh = 8,
-    SkillCycle = 1.6,
-    DashMinCd = 2.6,
-    DashMaxCd = 4.4,
-    DashChance = 0.55,
-
-    UseVirtualUser = true,
-    UseMouse1Click = false,
-    SmartEquip = true,
-    StrafeEnabled = true,
-    ReturnWaitSpot = false,
-    WaitSpot = nil,
+	-- Bersaglio
+	TargetFilter = "Escanor",
+	MaxDistance = 400,
+	
+	-- Combattimento
+	CombatMinDist = 4.6,
+	CombatMaxDist = 7.2,
+	StepBackDist = 3.5,
+	KnockbackDist = 12.5,
+	AttackRange = 13.5,
+	SkillRange = 24,
+	TurnSpeed = 10,
+	
+	-- Attacchi
+	AttackInterval = 0.16,
+	SkillCycle = 1.6,
+	
+	-- Equip
+	EquipInterval = 2.5,
+	SmartEquip = true,
+	
+	-- KiLock
+	LockRefresh = 8,
+	
+	-- Movimento
+	DashMinCd = 2.6,
+	DashMaxCd = 4.4,
+	DashChance = 0.55,
+	StrafeEnabled = true,
+	ReturnWaitSpot = false,
+	WaitSpot = nil,
+	
+	-- Demon Mark Smart
+	RespawnOverride = 0,          -- 0 = impara da solo
+	PreMarkMin = 1.2,             -- Anticipo minimo prima dello spawn
+	PreMarkMax = 2.8,             -- Anticipo massimo prima dello spawn
+	DemonOffMin = 1.0,            -- Ritardo minimo spegnimento dopo morte
+	DemonOffMax = 2.4,            -- Ritardo massimo spegnimento dopo morte
+	AvoidSpawnSplash = false,     -- Evita splash iniziale
+	SplashSafeDist = 12,          -- Distanza sicurezza splash
+	SplashWaitSec = 1.8,          -- Tempo attesa splash
+	
+	-- Input
+	UseVirtualUser = true,
+	UseMouse1Click = false,
 }
 
 local State = {
-    Alive = true,
-    Running = {},
-    Toggles = {},
-    MasterBusy = false,
-    RotConn = nil,
-    AfkConn = nil,
-
-    Sprinting = false,
-    DemonMark = false,
-    DemonMarkMob = nil,
-    LockedMob = nil,
-    LockedAt = 0,
-
-    WasInRange = false,
-    ReactUntil = 0,
-    NextDashAt = 0,
-    GoalAngle = 0,
-    GoalDist = 5.8,
-    NextStrafeAt = 0,
-    StuckTimer = 0,
-    MoveState = "Inattivo",
+	Alive = true,
+	Running = {},
+	Toggles = {},
+	MasterBusy = false,
+	RotConn = nil,
+	AfkConn = nil,
+	
+	-- Movimento
+	Sprinting = false,
+	MoveState = "Inattivo",
+	WasInRange = false,
+	ReactUntil = 0,
+	NextDashAt = 0,
+	DashingUntil = 0,
+	GoalAngle = 0,
+	GoalDist = 5.8,
+	NextStrafeAt = 0,
+	StuckTimer = 0,
+	
+	-- Demon Mark
+	DemonMark = false,
+	DemonMarkMob = nil,
+	DemonMarkOffAt = 0,
+	PreMarkDone = false,
+	
+	-- Target
+	LockedMob = nil,
+	LockedAt = 0,
+	
+	-- Combo M1
+	ComboHits = 0,
+	ComboTarget = 6,
+	CastingUntil = 0,
+	
+	-- Statistiche
+	KillCount = 0,
+	LastSpawnAt = 0,
+	LastKillAt = 0,
+	RespawnTime = nil,
+	LastSpawnPos = nil,
+	
+	-- Caching
+	MobFolder = nil,
+	CachedMob = nil,
+	CachedRoot = nil,
 }
 
 local BYTES = {
-    Equip = {
-        209, 3, 0, 64, 7, 82, 101, 113, 117, 101, 115, 116,
-        64, 10, 69, 113, 117, 105, 112, 76, 111, 103, 105, 99,
-        64, 5, 70, 111, 114, 99, 101, 48, 0, 64, 5, 69, 113,
-        117, 105, 112, 48, 1,
-    },
-    KiLockPrefix = {
-        209, 2, 0,
-        64, 6, 65, 99, 116, 105, 111, 110,
-        64, 6, 75, 105, 76, 111, 99, 107,
-        64, 6, 84, 97, 114, 103, 101, 116,
-        64,
-    },
-    DodgeW = {
-        209, 1, 0, 64, 9, 100, 105, 114, 101, 99, 116, 105, 111, 110, 64, 1, 87,
-    },
-    SprintOn = {
-        209, 1, 0, 64, 9, 115, 112, 114, 105, 110, 116, 105, 110, 103, 48, 1,
-    },
-    SprintOff = {
-        209, 1, 0, 64, 9, 115, 112, 114, 105, 110, 116, 105, 110, 103, 48, 0,
-    },
-    DemonMarkOn = {
-        209, 2, 0, 64, 6, 65, 99, 116, 105, 111, 110,
-        64, 9, 68, 101, 109, 111, 110, 77, 97, 114, 107, 64, 2, 79, 110, 48, 1,
-    },
-    DemonMarkOff = {
-        209, 2, 0, 64, 6, 65, 99, 116, 105, 111, 110,
-        64, 9, 68, 101, 109, 111, 110, 77, 97, 114, 107, 64, 2, 79, 110, 48, 0,
-    },
-    CastPrefix = {
-        209, 2, 0, 64, 6, 65, 99, 116, 105, 111, 110,
-        64, 4, 67, 97, 115, 116, 64, 5, 83, 107, 105, 108, 108, 64,
-    },
+	Equip = {
+		209, 3, 0, 64, 7, 82, 101, 113, 117, 101, 115, 116,
+		64, 10, 69, 113, 117, 105, 112, 76, 111, 103, 105, 99,
+		64, 5, 70, 111, 114, 99, 101, 48, 0, 64, 5, 69, 113,
+		117, 105, 112, 48, 1,
+	},
+	KiLockPrefix = {
+		209, 2, 0,
+		64, 6, 65, 99, 116, 105, 111, 110,
+		64, 6, 75, 105, 76, 111, 99, 107,
+		64, 6, 84, 97, 114, 103, 101, 116,
+		64,
+	},
+	DodgeW = {
+		209, 1, 0, 64, 9, 100, 105, 114, 101, 99, 116, 105, 111, 110, 64, 1, 87,
+	},
+	SprintOn = {
+		209, 1, 0, 64, 9, 115, 112, 114, 105, 110, 116, 105, 110, 103, 48, 1,
+	},
+	SprintOff = {
+		209, 1, 0, 64, 9, 115, 112, 114, 105, 110, 116, 105, 110, 103, 48, 0,
+	},
+	DemonMarkOn = {
+		209, 2, 0, 64, 6, 65, 99, 116, 105, 111, 110,
+		64, 9, 68, 101, 109, 111, 110, 77, 97, 114, 107, 64, 2, 79, 110, 48, 1,
+	},
+	DemonMarkOff = {
+		209, 2, 0, 64, 6, 65, 99, 116, 105, 111, 110,
+		64, 9, 68, 101, 109, 111, 110, 77, 97, 114, 107, 64, 2, 79, 110, 48, 0,
+	},
+	CastPrefix = {
+		209, 2, 0, 64, 6, 65, 99, 116, 105, 111, 110,
+		64, 4, 67, 97, 115, 116, 64, 5, 83, 107, 105, 108, 108, 64,
+	},
 }
 
-local SKILLS = { "DemonClap", "Hellblaze", "FrostBreath" }
+-- Solo DemonClap e Hellblaze (FrostBreath esclusa)
+local SKILLS = { "DemonClap", "Hellblaze" }
 
 -- ---------------------------------------------------------------------
 -- Utility
 -- ---------------------------------------------------------------------
 local function toast(title, content)
-    pcall(function()
-        Rayfield:Notify({ Title = title, Content = content, Duration = 5 })
-    end)
+	pcall(function()
+		Rayfield:Notify({ Title = title, Content = content, Duration = 5 })
+	end)
 end
 
 local function randRange(a, b)
-    return a + math.random() * (b - a)
+	if b <= a then return a end
+	return a + math.random() * (b - a)
 end
 
 local function buildBuffer(prefix, suffixStr)
-    if not buffer or type(buffer.create) ~= "function" then
-        return nil
-    end
-    local len = #prefix + (suffixStr and (1 + #suffixStr) or 0)
-    local b = buffer.create(len)
-    for i = 1, #prefix do
-        buffer.writeu8(b, i - 1, prefix[i])
-    end
-    if suffixStr then
-        buffer.writeu8(b, #prefix, #suffixStr)
-        for i = 1, #suffixStr do
-            buffer.writeu8(b, #prefix + i, string.byte(suffixStr, i))
-        end
-    end
-    return b
+	if not buffer or type(buffer.create) ~= "function" then
+		return nil
+	end
+	local len = #prefix + (suffixStr and (1 + #suffixStr) or 0)
+	local b = buffer.create(len)
+	for i = 1, #prefix do
+		buffer.writeu8(b, i - 1, prefix[i])
+	end
+	if suffixStr then
+		buffer.writeu8(b, #prefix, #suffixStr)
+		for i = 1, #suffixStr do
+			buffer.writeu8(b, #prefix + i, string.byte(suffixStr, i))
+		end
+	end
+	return b
 end
 
 local function getNetRay(name)
-    local folder = ReplicatedStorage:FindFirstChild("NetRayRemotes")
-    return folder and folder:FindFirstChild(name) or nil
+	local folder = ReplicatedStorage:FindFirstChild("NetRayRemotes")
+	return folder and folder:FindFirstChild(name) or nil
 end
 
 local function invokeNetRay(remoteName, prefix, suffixStr)
-    local rem = getNetRay(remoteName)
-    local buf = buildBuffer(prefix, suffixStr)
-    if rem and buf then
-        return pcall(function()
-            rem:InvokeServer(buf)
-        end)
-    end
-    return false
+	local rem = getNetRay(remoteName)
+	local buf = buildBuffer(prefix, suffixStr)
+	if rem and buf then
+		return pcall(function()
+			rem:InvokeServer(buf)
+		end)
+	end
+	return false
 end
 
 local function getCharacter()
-    local folder = workspace:FindFirstChild("Characters")
-    return (folder and folder:FindFirstChild(LocalPlayer.Name)) or LocalPlayer.Character
+	local folder = workspace:FindFirstChild("Characters")
+	return (folder and folder:FindFirstChild(LocalPlayer.Name)) or LocalPlayer.Character
 end
 
 local function getRoot()
-    local char = getCharacter()
-    return char and (char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart) or nil
+	local char = getCharacter()
+	return char and (char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart) or nil
 end
 
 local function getHumanoid()
-    local char = getCharacter()
-    return char and char:FindFirstChildOfClass("Humanoid") or nil
+	local char = getCharacter()
+	return char and char:FindFirstChildOfClass("Humanoid") or nil
 end
 
 local function isPlayerAlive()
-    local hum = getHumanoid()
-    local hrp = getRoot()
-    return hum ~= nil and hrp ~= nil and hum.Health > 0
+	local hum = getHumanoid()
+	local hrp = getRoot()
+	return hum ~= nil and hrp ~= nil and hum.Health > 0
 end
 
 local function isIgnored(inst)
-    for _, key in ipairs({ "Shop", "NPC", "_Setup", "Characters" }) do
-        if inst:FindFirstAncestor(key) then
-            return true
-        end
-    end
-    return false
+	for _, key in ipairs({ "Shop", "NPC", "_Setup", "Characters" }) do
+		if inst:FindFirstAncestor(key) then
+			return true
+		end
+	end
+	return false
 end
 
 local function getMobRoot(mob)
-    local r = mob:FindFirstChild("HumanoidRootPart")
-        or mob.PrimaryPart
-        or mob:FindFirstChild("UpperTorso")
-        or mob:FindFirstChild("Torso")
-    return (r and r:IsA("BasePart")) and r or nil
+	local r = mob:FindFirstChild("HumanoidRootPart")
+		or mob.PrimaryPart
+		or mob:FindFirstChild("UpperTorso")
+		or mob:FindFirstChild("Torso")
+	return (r and r:IsA("BasePart")) and r or nil
 end
 
 local function getMobHealth(mob, allowAttr)
-    local hum = mob:FindFirstChildOfClass("Humanoid")
-    if hum then
-        return hum.Health > 0, hum.Health, hum.MaxHealth
-    end
-    if allowAttr then
-        local hp = mob:GetAttribute("Health") or mob:GetAttribute("HP")
-        if type(hp) == "number" then
-            local mhp = mob:GetAttribute("MaxHealth") or mob:GetAttribute("MaxHP") or hp
-            return hp > 0, hp, mhp
-        end
-    end
-    return false, 0, 0
+	local hum = mob:FindFirstChildOfClass("Humanoid")
+	if hum then
+		return hum.Health > 0, hum.Health, hum.MaxHealth
+	end
+	if allowAttr then
+		local hp = mob:GetAttribute("Health") or mob:GetAttribute("HP")
+		if type(hp) == "number" then
+			local mhp = mob:GetAttribute("MaxHealth") or mob:GetAttribute("MaxHP") or hp
+			return hp > 0, hp, mhp
+		end
+	end
+	return false, 0, 0
 end
 
 local function stripUuid(name)
-    return (string.gsub(name, "%-%x+%-%x+%-%x+%-%x+%-%x+$", ""))
+	return (string.gsub(name, "%-%x+%-%x+%-%x+%-%x+%-%x+$", ""))
 end
 
-local function findTargetMob()
-    local myRoot = getRoot()
-    if not myRoot then
-        return nil, nil, math.huge
-    end
-    local myPos = myRoot.Position
-    local filter = string.lower(Cfg.TargetFilter or "")
-    local bestMob, bestRoot, bestDist = nil, nil, Cfg.MaxDistance
+-- Ricerca mob in un container specifico
+local function searchMobIn(container, myChar, myPos, filter, maxDist)
+	local list = (container == workspace) and container:GetDescendants() or container:GetChildren()
+	local bestMob, bestRoot, bestDist = nil, nil, maxDist
+	
+	for _, inst in ipairs(list) do
+		if inst:IsA("Model") and inst ~= myChar and not isIgnored(inst) then
+			local aliveHp = getMobHealth(inst, filter ~= "")
+			local mRoot = aliveHp and getMobRoot(inst) or nil
+			if mRoot and (filter == "" or string.find(string.lower(inst.Name), filter, 1, true)) then
+				local dist = (myPos - mRoot.Position).Magnitude
+				if dist <= bestDist then
+					bestMob, bestRoot, bestDist = inst, mRoot, dist
+				end
+			end
+		end
+	end
+	
+	return bestMob, bestRoot
+end
 
-    for _, inst in ipairs(workspace:GetDescendants()) do
-        if inst:IsA("Model") and inst ~= getCharacter() and not isIgnored(inst) then
-            local aliveHp = getMobHealth(inst, filter ~= "")
-            local mRoot = aliveHp and getMobRoot(inst) or nil
-            if mRoot and (filter == "" or string.find(string.lower(inst.Name), filter, 1, true)) then
-                local dist = (myPos - mRoot.Position).Magnitude
-                if dist <= bestDist then
-                    bestMob, bestRoot, bestDist = inst, mRoot, dist
-                end
-            end
-        end
-    end
-    return bestMob, bestRoot, bestDist
+-- Scanner centralizzato ogni 0.2s (evita GetDescendants a 60 FPS)
+task.spawn(function()
+	while State.Alive do
+		pcall(function()
+			local myRoot = getRoot()
+			local myChar = getCharacter()
+			if not myRoot then
+				State.CachedMob = nil
+				State.CachedRoot = nil
+				return
+			end
+			
+			local myPos = myRoot.Position
+			local filter = string.lower(Cfg.TargetFilter or "")
+			local bestMob, bestRoot = nil, nil
+			
+			-- Prima cerca nella cartella cached (più veloce)
+			if State.MobFolder and State.MobFolder.Parent and State.MobFolder ~= workspace then
+				bestMob, bestRoot = searchMobIn(State.MobFolder, myChar, myPos, filter, Cfg.MaxDistance)
+			end
+			
+			-- Se non trovato, cerca in tutto il workspace
+			if not bestMob then
+				bestMob, bestRoot = searchMobIn(workspace, myChar, myPos, filter, Cfg.MaxDistance)
+				if bestMob and bestMob.Parent and bestMob.Parent ~= workspace then
+					State.MobFolder = bestMob.Parent
+				end
+			end
+			
+			State.CachedMob = bestMob
+			State.CachedRoot = bestRoot
+		end)
+		task.wait(0.2)
+	end
+end)
+
+local function getTarget()
+	local myRoot = getRoot()
+	local mob = State.CachedMob
+	local mRoot = State.CachedRoot
+	
+	if not myRoot or not mob or not mob.Parent or not mRoot or not mRoot.Parent then
+		return nil, nil, math.huge
+	end
+	
+	local filter = string.lower(Cfg.TargetFilter or "")
+	if not getMobHealth(mob, filter ~= "") then
+		State.CachedMob = nil
+		State.CachedRoot = nil
+		return nil, nil, math.huge
+	end
+	
+	return mob, mRoot, (myRoot.Position - mRoot.Position).Magnitude
+end
+
+local function getRespawnDuration()
+	if Cfg.RespawnOverride > 0 then
+		return Cfg.RespawnOverride
+	end
+	return State.RespawnTime
 end
 
 local function scanNearby(maxDist, includeRemotes)
-    local myRoot = getRoot()
-    local myPos = myRoot and myRoot.Position or (workspace.CurrentCamera and workspace.CurrentCamera.CFrame.Position or Vector3.zero)
-    local found = {}
-
-    for _, inst in ipairs(workspace:GetDescendants()) do
-        if inst:IsA("Model") and inst ~= getCharacter() and not isIgnored(inst) then
-            if inst:FindFirstChildOfClass("Humanoid") or inst:GetAttribute("Health") or inst:GetAttribute("HP") then
-                local mRoot = getMobRoot(inst) or inst:FindFirstChildWhichIsA("BasePart")
-                if mRoot then
-                    local dist = (myPos - mRoot.Position).Magnitude
-                    if dist <= maxDist then
-                        found[#found + 1] = { mob = inst, dist = dist }
-                    end
-                end
-            end
-        end
-    end
-    table.sort(found, function(a, b)
-        return a.dist < b.dist
-    end)
-
-    local lines = { "Mob vicini (" .. #found .. "):" }
-    for i = 1, math.min(#found, 8) do
-        local _, hp, mhp = getMobHealth(found[i].mob, true)
-        lines[#lines + 1] = string.format("%d) %s | %.0f/%.0f | %.0f studs", i, found[i].mob:GetFullName(), hp, mhp, found[i].dist)
-    end
-    if includeRemotes then
-        lines[#lines + 1] = "\nNetRayRemotes:"
-        local nr = ReplicatedStorage:FindFirstChild("NetRayRemotes")
-        if nr then
-            for _, c in ipairs(nr:GetChildren()) do
-                lines[#lines + 1] = "  " .. c.ClassName .. ": " .. c.Name
-            end
-        else
-            lines[#lines + 1] = "  (cartella non trovata)"
-        end
-    end
-    return table.concat(lines, "\n"), found
+	local myRoot = getRoot()
+	local myPos = myRoot and myRoot.Position or (workspace.CurrentCamera and workspace.CurrentCamera.CFrame.Position or Vector3.zero)
+	local found = {}
+	
+	for _, inst in ipairs(workspace:GetDescendants()) do
+		if inst:IsA("Model") and inst ~= getCharacter() and not isIgnored(inst) then
+			if inst:FindFirstChildOfClass("Humanoid") or inst:GetAttribute("Health") or inst:GetAttribute("HP") then
+				local mRoot = getMobRoot(inst) or inst:FindFirstChildWhichIsA("BasePart")
+				if mRoot then
+					local dist = (myPos - mRoot.Position).Magnitude
+					if dist <= maxDist then
+						found[#found + 1] = { mob = inst, dist = dist }
+					end
+				end
+			end
+		end
+	end
+	
+	table.sort(found, function(a, b)
+		return a.dist < b.dist
+	end)
+	
+	local lines = { "Mob vicini (" .. #found .. "):" }
+	for i = 1, math.min(#found, 8) do
+		local _, hp, mhp = getMobHealth(found[i].mob, true)
+		lines[#lines + 1] = string.format("%d) %s | %.0f/%.0f | %.0f studs", i, found[i].mob:GetFullName(), hp, mhp, found[i].dist)
+	end
+	
+	if includeRemotes then
+		lines[#lines + 1] = "\nNetRayRemotes:"
+		local nr = ReplicatedStorage:FindFirstChild("NetRayRemotes")
+		if nr then
+			for _, c in ipairs(nr:GetChildren()) do
+				lines[#lines + 1] = "  " .. c.ClassName .. ": " .. c.Name
+			end
+		else
+			lines[#lines + 1] = "  (non trovata)"
+		end
+	end
+	
+	return table.concat(lines, "\n"), found
 end
 
 local function setSprint(active)
-    if State.Sprinting == active then
-        return
-    end
-    State.Sprinting = active
-    invokeNetRay("Sprint_RF", active and BYTES.SprintOn or BYTES.SprintOff)
+	if State.Sprinting == active then
+		return
+	end
+	State.Sprinting = active
+	invokeNetRay("Sprint_RF", active and BYTES.SprintOn or BYTES.SprintOff)
 end
 
 local function setDemonMark(active)
-    if State.DemonMark == active then
-        return
-    end
-    State.DemonMark = active
-    invokeNetRay("CastSkill_RF", active and BYTES.DemonMarkOn or BYTES.DemonMarkOff)
+	if State.DemonMark == active then
+		return
+	end
+	State.DemonMark = active
+	invokeNetRay("CastSkill_RF", active and BYTES.DemonMarkOn or BYTES.DemonMarkOff)
 end
 
 local function startLoop(key, interval, step)
-    local id = (State.Running[key] or 0) + 1
-    State.Running[key] = id
-    task.spawn(function()
-        while State.Alive and State.Running[key] == id do
-            local ok, err = pcall(step, function()
-                return State.Alive and State.Running[key] == id
-            end)
-            if not ok then
-                warn("[Auto Arma] " .. key .. ": " .. tostring(err))
-            end
-            task.wait(type(interval) == "function" and interval() or interval)
-        end
-    end)
+	local id = (State.Running[key] or 0) + 1
+	State.Running[key] = id
+	task.spawn(function()
+		while State.Alive and State.Running[key] == id do
+			local ok, err = pcall(step, function()
+				return State.Alive and State.Running[key] == id
+			end)
+			if not ok then
+				warn("[Auto Arma] " .. key .. ": " .. tostring(err))
+			end
+			task.wait(type(interval) == "function" and interval() or interval)
+		end
+	end)
 end
 
 local function stopLoop(key)
-    State.Running[key] = (State.Running[key] or 0) + 1
+	State.Running[key] = (State.Running[key] or 0) + 1
 end
 
 local function loopToggle(tab, name, flag, interval, step, onToggle)
-    local t = tab:CreateToggle({
-        Name = name,
-        CurrentValue = false,
-        Flag = flag,
-        Callback = function(Value)
-            if Value then
-                startLoop(flag, interval, step)
-            else
-                stopLoop(flag)
-            end
-            if onToggle then
-                pcall(onToggle, Value)
-            end
-        end,
-    })
-    State.Toggles[flag] = t
-    return t
+	local t = tab:CreateToggle({
+		Name = name,
+		CurrentValue = false,
+		Flag = flag,
+		Callback = function(Value)
+			if Value then
+				startLoop(flag, interval, step)
+			else
+				stopLoop(flag)
+			end
+			if onToggle then
+				pcall(onToggle, Value)
+			end
+		end,
+	})
+	State.Toggles[flag] = t
+	return t
 end
 
 -- ---------------------------------------------------------------------
 -- Scheda COMBAT
 -- ---------------------------------------------------------------------
 local MASTER_FLAGS = {
-    "LegitMove",
-    "AutoKiLock",
-    "AutoEquip",
-    "AutoDemonMark",
-    "AutoSkills",
-    "AutoAttack",
-    "AutoAntiAFK",
+	"LegitMove",
+	"AutoKiLock",
+	"AutoEquip",
+	"AutoDemonMark",
+	"AutoSkills",
+	"AutoAttack",
+	"AutoAntiAFK",
 }
 
 MainTab:CreateSection("Controllo rapido")
 local TargetLabel = MainTab:CreateLabel("Bersaglio: in ricerca...")
-local MoveLabel = MainTab:CreateLabel("Movimento: Inattivo | DemonMark: OFF")
+local MoveLabel = MainTab:CreateLabel("Stato: Inattivo | DM: OFF | Kill: 0")
 
 State.Toggles["MasterToggle"] = MainTab:CreateToggle({
-    Name = "AVVIA TUTTO (Combat Completo)",
-    CurrentValue = false,
-    Flag = "MasterToggle",
-    Callback = function(Value)
-        if State.MasterBusy then return end
-        State.MasterBusy = true
-        task.spawn(function()
-            for _, flag in ipairs(MASTER_FLAGS) do
-                if not State.Alive then break end
-                local tog = State.Toggles[flag]
-                if tog then
-                    pcall(function()
-                        tog:Set(Value)
-                    end)
-                    task.wait(0.05)
-                end
-            end
-            State.MasterBusy = false
-        end)
-    end,
+	Name = "AVVIA TUTTO (Combat Completo)",
+	CurrentValue = false,
+	Flag = "MasterToggle",
+	Callback = function(Value)
+		if State.MasterBusy then return end
+		State.MasterBusy = true
+		task.spawn(function()
+			for _, flag in ipairs(MASTER_FLAGS) do
+				if not State.Alive then break end
+				local tog = State.Toggles[flag]
+				if tog then
+					pcall(function()
+						tog:Set(Value)
+					end)
+					task.wait(0.05)
+				end
+			end
+			State.MasterBusy = false
+		end)
+	end,
 })
 
 MainTab:CreateSection("Bersaglio")
@@ -433,474 +538,608 @@ local FilterInput = nil
 local ScanLabel = MainTab:CreateLabel("Premi vicino al boss per rilevarlo")
 
 MainTab:CreateButton({
-    Name = "Individua nemici vicini",
-    Callback = function()
-        local txt, list = scanNearby(220, false)
-        if type(setclipboard) == "function" then
-            pcall(setclipboard, txt)
-        end
-        print(txt)
-        if list[1] then
-            local base = stripUuid(list[1].mob.Name)
-            ScanLabel:Set(string.format("Piu' vicino: %s (%.0f studs)", base, list[1].dist))
-            toast("Trovati " .. #list, "Piu' vicino: " .. base)
-        else
-            ScanLabel:Set("Nessun nemico entro 220 studs")
-            toast("Individua", "Nessun nemico vicino trovato.")
-        end
-    end,
+	Name = "Individua nemici vicini",
+	Callback = function()
+		local txt, list = scanNearby(220, false)
+		if type(setclipboard) == "function" then
+			pcall(setclipboard, txt)
+		end
+		print(txt)
+		if list[1] then
+			local base = stripUuid(list[1].mob.Name)
+			ScanLabel:Set(string.format("Piu' vicino: %s (%.0f studs)", base, list[1].dist))
+			toast("Trovati " .. #list, "Piu' vicino: " .. base)
+		else
+			ScanLabel:Set("Nessun nemico entro 220 studs")
+			toast("Individua", "Nessun nemico vicino trovato.")
+		end
+	end,
 })
 
 MainTab:CreateButton({
-    Name = "Imposta nemico piu' vicino come bersaglio",
-    Callback = function()
-        local _, list = scanNearby(250, false)
-        if list[1] then
-            local base = stripUuid(list[1].mob.Name)
-            Cfg.TargetFilter = base
-            if FilterInput then
-                pcall(function()
-                    FilterInput:Set(base)
-                end)
-            end
-            ScanLabel:Set("Bersaglio impostato: " .. base)
-            toast("Bersaglio", base)
-        else
-            toast("Bersaglio", "Nessun nemico trovato.")
-        end
-    end,
+	Name = "Imposta nemico piu' vicino come bersaglio",
+	Callback = function()
+		local _, list = scanNearby(250, false)
+		if list[1] then
+			local base = stripUuid(list[1].mob.Name)
+			Cfg.TargetFilter = base
+			State.MobFolder = nil
+			if FilterInput then
+				pcall(function()
+					FilterInput:Set(base)
+				end)
+			end
+			ScanLabel:Set("Bersaglio impostato: " .. base)
+			toast("Bersaglio", base)
+		else
+			toast("Bersaglio", "Nessun nemico trovato.")
+		end
+	end,
 })
 
 MainTab:CreateSection("Movimento e Combattimento")
 
--- Movimento Legit (camminata naturale + sprint + dash + rotazione fluida)
+-- Movimento Legit (camminata naturale + sprint + dash + offset + anti-splash)
 loopToggle(MainTab, "Movimento Legit (corsa + dash + offset)", "LegitMove", function()
-    return randRange(0.10, 0.16)
+	return randRange(0.10, 0.16)
 end, function()
-    if not isPlayerAlive() then
-        State.MoveState = "Morto / Respawn"
-        State.WasInRange = false
-        setSprint(false)
-        return
-    end
-
-    local hrp = getRoot()
-    local hum = getHumanoid()
-    local mob, mRoot, mobDist = findTargetMob()
-
-    if not mob or not mRoot then
-        State.WasInRange = false
-        setSprint(false)
-        if Cfg.ReturnWaitSpot and Cfg.WaitSpot then
-            local flatWait = Vector3.new(Cfg.WaitSpot.X, hrp.Position.Y, Cfg.WaitSpot.Z)
-            if (hrp.Position - flatWait).Magnitude > 4 then
-                State.MoveState = "Torno al punto attesa"
-                hum.AutoRotate = true
-                hum:MoveTo(flatWait)
-                return
-            end
-        end
-        State.MoveState = "In attesa del boss"
-        return
-    end
-
-    local now = os.clock()
-
-    -- Calcola vettore dal nemico verso di noi per stare leggermente spostati (mai dentro)
-    local dx = hrp.Position.X - mRoot.Position.X
-    local dz = hrp.Position.Z - mRoot.Position.Z
-    local flatDist = math.sqrt(dx * dx + dz * dz)
-
-    if now >= State.NextStrafeAt or State.GoalAngle == 0 then
-        State.NextStrafeAt = now + randRange(3.2, 6.5)
-        State.GoalDist = randRange(Cfg.CombatMinDist, Cfg.CombatMaxDist)
-        if Cfg.StrafeEnabled then
-            local baseAngle = math.atan2(dz, dx)
-            State.GoalAngle = baseAngle + randRange(-0.55, 0.55)
-        else
-            State.GoalAngle = math.atan2(dz, dx)
-        end
-    end
-
-    local goalX = mRoot.Position.X + math.cos(State.GoalAngle) * State.GoalDist
-    local goalZ = mRoot.Position.Z + math.sin(State.GoalAngle) * State.GoalDist
-    local goalPos = Vector3.new(goalX, hrp.Position.Y, goalZ)
-    local gapToGoal = (Vector3.new(hrp.Position.X, 0, hrp.Position.Z) - Vector3.new(goalX, 0, goalZ)).Magnitude
-
-    -- Rileva sbalzo appena avvenuto e simula micro-reazione umana
-    if mobDist <= Cfg.CombatMaxDist + 3 then
-        State.WasInRange = true
-    elseif State.WasInRange and mobDist > Cfg.KnockbackDist then
-        State.WasInRange = false
-        State.ReactUntil = now + randRange(0.12, 0.28)
-    end
-
-    if now < State.ReactUntil then
-        State.MoveState = "Reazione..."
-        return
-    end
-
-    if mobDist > Cfg.KnockbackDist then
-        hum.AutoRotate = true
-        if now >= State.NextDashAt and math.random() < Cfg.DashChance then
-            State.MoveState = "Dash verso il boss"
-            State.NextDashAt = now + randRange(Cfg.DashMinCd, Cfg.DashMaxCd)
-            local lookAt = Vector3.new(mRoot.Position.X, hrp.Position.Y, mRoot.Position.Z)
-            if (lookAt - hrp.Position).Magnitude > 0.2 then
-                hrp.CFrame = hrp.CFrame:Lerp(CFrame.lookAt(hrp.Position, lookAt), 0.85)
-            end
-            invokeNetRay("Dodge_RF", BYTES.DodgeW)
-        else
-            State.MoveState = "Corsa (Sprint) verso il boss"
-            setSprint(true)
-        end
-        hum:MoveTo(goalPos)
-
-        -- Salto naturale se incastrato su un ostacolo mentre corre
-        local hVel = Vector3.new(hrp.AssemblyLinearVelocity.X, 0, hrp.AssemblyLinearVelocity.Z).Magnitude
-        if hVel < 2.5 then
-            State.StuckTimer = State.StuckTimer + 0.13
-            if State.StuckTimer > 0.75 then
-                State.StuckTimer = 0
-                hum.Jump = true
-            end
-        else
-            State.StuckTimer = 0
-        end
-    elseif flatDist < Cfg.StepBackDist or gapToGoal > 2.4 then
-        State.MoveState = (flatDist < Cfg.StepBackDist) and "Mi sposto (troppo vicino)" or "Aggiusto posizione"
-        setSprint(false)
-        State.StuckTimer = 0
-        hum.AutoRotate = true
-        hum:MoveTo(goalPos)
-    else
-        State.MoveState = "In posizione (combat)"
-        setSprint(false)
-        State.StuckTimer = 0
-        hum:MoveTo(hrp.Position)
-    end
+	if not isPlayerAlive() then
+		State.MoveState = "Morto / Respawn"
+		State.WasInRange = false
+		setSprint(false)
+		return
+	end
+	
+	local now = os.clock()
+	local hrp = getRoot()
+	local hum = getHumanoid()
+	local mob, mRoot, mobDist = getTarget()
+	
+	-- Se in dash, aspetta
+	if now < State.DashingUntil then
+		State.MoveState = "Dash in corso"
+		return
+	end
+	
+	if not mob or not mRoot then
+		State.WasInRange = false
+		setSprint(false)
+		
+		-- Torna al punto attesa o preparati allo spawn
+		local waitPos = Cfg.WaitSpot
+		local rTime = getRespawnDuration()
+		local timeLeft = (rTime and State.LastKillAt > 0) and ((State.LastKillAt + rTime) - now) or math.huge
+		
+		if not waitPos and State.LastSpawnPos and timeLeft <= 4.5 then
+			waitPos = State.LastSpawnPos + Vector3.new(0, 0, Cfg.AvoidSpawnSplash and Cfg.SplashSafeDist or 7)
+		end
+		
+		if (Cfg.ReturnWaitSpot or timeLeft <= 4.5) and waitPos then
+			local flatWait = Vector3.new(waitPos.X, hrp.Position.Y, waitPos.Z)
+			if (hrp.Position - flatWait).Magnitude > 3.5 then
+				State.MoveState = (timeLeft <= 4.5) and "Mi preparo allo spawn" or "Torno al punto attesa"
+				hum.AutoRotate = true
+				hum:MoveTo(flatWait)
+				return
+			end
+		end
+		
+		State.MoveState = "In attesa del boss"
+		return
+	end
+	
+	local dx = hrp.Position.X - mRoot.Position.X
+	local dz = hrp.Position.Z - mRoot.Position.Z
+	local flatDist = math.sqrt(dx * dx + dz * dz)
+	
+	-- Se attivo Evita Splash allo spawn: stai a ~12 studs per i primi 1.8s
+	local inSpawnSplash = Cfg.AvoidSpawnSplash and State.LastSpawnAt > 0 and (now - State.LastSpawnAt) < Cfg.SplashWaitSec
+	local desiredMin = inSpawnSplash and (Cfg.SplashSafeDist - 1) or Cfg.CombatMinDist
+	local desiredMax = inSpawnSplash and (Cfg.SplashSafeDist + 1.5) or Cfg.CombatMaxDist
+	
+	-- Aggiorna obiettivo strafe
+	if now >= State.NextStrafeAt or State.GoalAngle == 0 or inSpawnSplash then
+		State.NextStrafeAt = now + randRange(3.0, 6.2)
+		State.GoalDist = randRange(desiredMin, desiredMax)
+		local baseAngle = math.atan2(dz, dx)
+		if Cfg.StrafeEnabled and not inSpawnSplash then
+			State.GoalAngle = baseAngle + randRange(-0.55, 0.55)
+		else
+			State.GoalAngle = baseAngle
+		end
+	end
+	
+	local goalX = mRoot.Position.X + math.cos(State.GoalAngle) * State.GoalDist
+	local goalZ = mRoot.Position.Z + math.sin(State.GoalAngle) * State.GoalDist
+	local goalPos = Vector3.new(goalX, hrp.Position.Y, goalZ)
+	local gapToGoal = (Vector3.new(hrp.Position.X, 0, hrp.Position.Z) - Vector3.new(goalX, 0, goalZ)).Magnitude
+	
+	-- Rileva sbalzo
+	if mobDist <= Cfg.CombatMaxDist + 3 then
+		State.WasInRange = true
+	elseif State.WasInRange and mobDist > Cfg.KnockbackDist and not inSpawnSplash then
+		State.WasInRange = false
+		State.ReactUntil = now + randRange(0.12, 0.28)
+	end
+	
+	if now < State.ReactUntil then
+		State.MoveState = "Reazione..."
+		return
+	end
+	
+	-- Movimento verso il boss
+	if not inSpawnSplash and mobDist > Cfg.KnockbackDist then
+		hum.AutoRotate = true
+		if now >= State.NextDashAt and math.random() < Cfg.DashChance then
+			State.MoveState = "Dash verso il boss"
+			State.NextDashAt = now + randRange(Cfg.DashMinCd, Cfg.DashMaxCd)
+			State.DashingUntil = now + 0.35  -- Pausa recupero dopo dash
+			
+			local lookAt = Vector3.new(mRoot.Position.X, hrp.Position.Y, mRoot.Position.Z)
+			if (lookAt - hrp.Position).Magnitude > 0.2 then
+				hrp.CFrame = hrp.CFrame:Lerp(CFrame.lookAt(hrp.Position, lookAt), 0.85)
+			end
+			invokeNetRay("Dodge_RF", BYTES.DodgeW)
+			return
+		else
+			State.MoveState = "Corsa (Sprint) verso il boss"
+			setSprint(true)
+		end
+		
+		hum:MoveTo(goalPos)
+		
+		-- Salto se incastrato
+		local hVel = Vector3.new(hrp.AssemblyLinearVelocity.X, 0, hrp.AssemblyLinearVelocity.Z).Magnitude
+		if hVel < 2.5 then
+			State.StuckTimer = State.StuckTimer + 0.13
+			if State.StuckTimer > 0.75 then
+				State.StuckTimer = 0
+				hum.Jump = true
+			end
+		else
+			State.StuckTimer = 0
+		end
+	elseif flatDist < (inSpawnSplash and Cfg.SplashSafeDist - 2 or Cfg.StepBackDist) or gapToGoal > 2.4 then
+		State.MoveState = inSpawnSplash and "Evito splash iniziale" or ((flatDist < Cfg.StepBackDist) and "Mi sposto (troppo vicino)" or "Aggiusto posizione")
+		setSprint(false)
+		State.StuckTimer = 0
+		hum.AutoRotate = true
+		hum:MoveTo(goalPos)
+	else
+		State.MoveState = inSpawnSplash and "Attendo fine splash" or "In posizione (combat)"
+		setSprint(false)
+		State.StuckTimer = 0
+		hum:MoveTo(hrp.Position)
+	end
 end, function(val)
-    if State.RotConn then
-        State.RotConn:Disconnect()
-        State.RotConn = nil
-    end
-    if not val then
-        State.MoveState = "Inattivo"
-        task.spawn(setSprint, false)
-        local hum = getHumanoid()
-        if hum then
-            hum.AutoRotate = true
-        end
-        return
-    end
-
-    -- Rotazione fluida verso il boss solo quando sei in range di combattimento
-    State.RotConn = RunService.Heartbeat:Connect(function(dt)
-        if not State.Alive or not isPlayerAlive() then
-            return
-        end
-        local hrp = getRoot()
-        local hum = getHumanoid()
-        local mob, mRoot, mobDist = findTargetMob()
-        if not hrp or not hum or not mob or not mRoot then
-            return
-        end
-        if mobDist <= Cfg.CombatMaxDist + 3.5 and hum.MoveDirection.Magnitude < 0.2 then
-            local lookAt = Vector3.new(mRoot.Position.X, hrp.Position.Y, mRoot.Position.Z)
-            if (lookAt - hrp.Position).Magnitude > 0.3 then
-                hum.AutoRotate = false
-                local targetCF = CFrame.lookAt(hrp.Position, lookAt)
-                hrp.CFrame = hrp.CFrame:Lerp(targetCF, math.clamp(dt * Cfg.TurnSpeed, 0, 1))
-            end
-        else
-            hum.AutoRotate = true
-        end
-    end)
+	if State.RotConn then
+		State.RotConn:Disconnect()
+		State.RotConn = nil
+	end
+	if not val then
+		State.MoveState = "Inattivo"
+		task.spawn(setSprint, false)
+		local hum = getHumanoid()
+		if hum then
+			hum.AutoRotate = true
+		end
+		return
+	end
+	
+	-- Rotazione fluida verso il boss
+	State.RotConn = RunService.Heartbeat:Connect(function(dt)
+		if not State.Alive or not isPlayerAlive() then
+			return
+		end
+		local hrp = getRoot()
+		local hum = getHumanoid()
+		local mob, mRoot, mobDist = getTarget()
+		if not hrp or not hum or not mob or not mRoot then
+			return
+		end
+		if mobDist <= Cfg.CombatMaxDist + 4 and hum.MoveDirection.Magnitude < 0.2 and os.clock() >= State.DashingUntil then
+			local lookAt = Vector3.new(mRoot.Position.X, hrp.Position.Y, mRoot.Position.Z)
+			if (lookAt - hrp.Position).Magnitude > 0.3 then
+				hum.AutoRotate = false
+				local targetCF = CFrame.lookAt(hrp.Position, lookAt)
+				hrp.CFrame = hrp.CFrame:Lerp(targetCF, math.clamp(dt * Cfg.TurnSpeed, 0, 1))
+			end
+		else
+			hum.AutoRotate = true
+		end
+	end)
 end)
 
 -- Auto KiLock (solo su nuovo nemico o refresh lento)
 loopToggle(MainTab, "Auto KiLock (CastSkill_RF)", "AutoKiLock", 0.3, function()
-    if not isPlayerAlive() then
-        State.LockedMob = nil
-        return
-    end
-    local mob = findTargetMob()
-    if not mob then
-        State.LockedMob = nil
-        return
-    end
-    local now = os.clock()
-    local refreshDue = Cfg.LockRefresh > 0 and (now - State.LockedAt >= Cfg.LockRefresh)
-    if mob == State.LockedMob and not refreshDue then
-        return
-    end
-    if invokeNetRay("CastSkill_RF", BYTES.KiLockPrefix, mob.Name) then
-        State.LockedMob = mob
-        State.LockedAt = now
-    end
+	if not isPlayerAlive() then
+		State.LockedMob = nil
+		return
+	end
+	local mob = getTarget()
+	if not mob then
+		State.LockedMob = nil
+		return
+	end
+	local now = os.clock()
+	local refreshDue = Cfg.LockRefresh > 0 and (now - State.LockedAt >= Cfg.LockRefresh)
+	if mob == State.LockedMob and not refreshDue then
+		return
+	end
+	if invokeNetRay("CastSkill_RF", BYTES.KiLockPrefix, mob.Name) then
+		State.LockedMob = mob
+		State.LockedAt = now
+	end
 end)
 
--- Auto Equip intelligente (non spamma se hai gia' il Tool in mano)
+-- Auto Equip intelligente
 loopToggle(MainTab, "Auto Equip Arma (WeaponRequest_RF)", "AutoEquip", function()
-    return randRange(Cfg.EquipInterval, Cfg.EquipInterval + 0.8)
+	return randRange(Cfg.EquipInterval, Cfg.EquipInterval + 0.8)
 end, function()
-    if not isPlayerAlive() then return end
-    local char = getCharacter()
-    if Cfg.SmartEquip and char and char:FindFirstChildWhichIsA("Tool") then
-        return
-    end
-    invokeNetRay("WeaponRequest_RF", BYTES.Equip)
+	if not isPlayerAlive() then return end
+	local char = getCharacter()
+	if Cfg.SmartEquip and char and char:FindFirstChildWhichIsA("Tool") then
+		return
+	end
+	invokeNetRay("WeaponRequest_RF", BYTES.Equip)
 end)
 
--- Auto Demon Mark (spawn = ON con micro-ritardo, morte = OFF con micro-ritardo)
-loopToggle(MainTab, "Auto Demon Mark (spawn=ON / morto=OFF)", "AutoDemonMark", 0.25, function(isActive)
-    if not isPlayerAlive() then
-        State.DemonMark = false
-        State.DemonMarkMob = nil
-        return
-    end
-    local mob = findTargetMob()
-    if mob then
-        if mob ~= State.DemonMarkMob then
-            State.DemonMarkMob = mob
-            State.DemonMark = false
-            task.wait(randRange(0.25, 0.55))
-            if not isActive() or not isPlayerAlive() then return end
-            if findTargetMob() == mob then
-                setDemonMark(true)
-            end
-        elseif not State.DemonMark then
-            setDemonMark(true)
-        end
-    else
-        if State.DemonMark or State.DemonMarkMob ~= nil then
-            State.DemonMarkMob = nil
-            task.wait(randRange(0.30, 0.65))
-            if not isActive() then return end
-            if not findTargetMob() then
-                setDemonMark(false)
-            end
-        end
-    end
+-- Auto Demon Mark (trasformazione: anticipo sullo spawn + ritardo voluto alla morte)
+loopToggle(MainTab, "Auto Demon Mark (anticipo spawn + ritardo morte)", "AutoDemonMark", 0.2, function(isActive)
+	local now = os.clock()
+	
+	if not isPlayerAlive() then
+		State.DemonMark = false
+		State.DemonMarkMob = nil
+		State.PreMarkDone = false
+		return
+	end
+	
+	local mob, mRoot = getTarget()
+	
+	if mob then
+		if mob ~= State.DemonMarkMob then
+			-- Nuovo boss appena spawnato
+			if State.LastKillAt > 0 then
+				local gap = now - State.LastKillAt
+				if gap > 3 and gap < 300 then
+					State.RespawnTime = gap
+				end
+			end
+			State.LastSpawnAt = now
+			State.LastSpawnPos = mRoot and mRoot.Position or State.LastSpawnPos
+			State.DemonMarkMob = mob
+			State.DemonMarkOffAt = 0
+			State.PreMarkDone = false
+			
+			if not State.DemonMark then
+				task.wait(randRange(0.20, 0.50))
+				if not isActive() or not isPlayerAlive() then return end
+				if getTarget() == mob then
+					setDemonMark(true)
+				end
+			end
+		elseif not State.DemonMark then
+			setDemonMark(true)
+		end
+	else
+		if State.DemonMarkMob ~= nil then
+			-- Boss appena morto: programma lo spegnimento con ritardo naturale
+			State.KillCount = State.KillCount + 1
+			State.LastKillAt = now
+			State.DemonMarkMob = nil
+			State.PreMarkDone = false
+			State.DemonMarkOffAt = now + randRange(Cfg.DemonOffMin, Cfg.DemonOffMax)
+		end
+		
+		if State.DemonMark and State.DemonMarkOffAt > 0 and now >= State.DemonMarkOffAt then
+			State.DemonMarkOffAt = 0
+			setDemonMark(false)
+		end
+		
+		-- Anticipo spawn se conosciamo il tempo di respawn
+		local rTime = getRespawnDuration()
+		if rTime and State.LastKillAt > 0 and not State.PreMarkDone and rTime > (Cfg.DemonOffMax + Cfg.PreMarkMax + 1.5) then
+			local timeLeft = (State.LastKillAt + rTime) - now
+			if timeLeft <= randRange(Cfg.PreMarkMin, Cfg.PreMarkMax) and timeLeft > -2 then
+				State.PreMarkDone = true
+				State.DemonMarkOffAt = 0
+				setDemonMark(true)
+			end
+		end
+	end
 end, function(val)
-    if not val then
-        State.DemonMarkMob = nil
-        task.spawn(setDemonMark, false)
-    end
+	if not val then
+		State.DemonMarkMob = nil
+		State.DemonMarkOffAt = 0
+		State.PreMarkDone = false
+		task.spawn(setDemonMark, false)
+	end
 end)
 
--- Auto 3 Skill (DemonClap -> Hellblaze -> FrostBreath)
-loopToggle(MainTab, "Auto 3 Skill (DemonClap/Hellblaze/FrostBreath)", "AutoSkills", function()
-    return randRange(Cfg.SkillCycle, Cfg.SkillCycle + 0.45)
+-- Auto 2 Skill (DemonClap -> Hellblaze) con pausa M1 durante cast
+loopToggle(MainTab, "Auto 2 Skill (DemonClap/Hellblaze)", "AutoSkills", function()
+	return randRange(Cfg.SkillCycle, Cfg.SkillCycle + 0.45)
 end, function(isActive)
-    if not isPlayerAlive() then return end
-    local mob, _, dist = findTargetMob()
-    if not mob or dist > Cfg.SkillRange then
-        return
-    end
-    for _, skillName in ipairs(SKILLS) do
-        if not isActive() or not isPlayerAlive() then break end
-        local mNow, _, dNow = findTargetMob()
-        if not mNow or dNow > Cfg.SkillRange then break end
-        invokeNetRay("CastSkill_RF", BYTES.CastPrefix, skillName)
-        task.wait(randRange(0.22, 0.36))
-    end
+	if not isPlayerAlive() then return end
+	local mob, _, dist = getTarget()
+	if not mob or dist > Cfg.SkillRange then
+		return
+	end
+	
+	for _, skillName in ipairs(SKILLS) do
+		if not isActive() or not isPlayerAlive() then break end
+		local mNow, _, dNow = getTarget()
+		if not mNow or dNow > Cfg.SkillRange then break end
+		
+		-- Pausa M1 durante il cast
+		State.CastingUntil = os.clock() + 0.35
+		invokeNetRay("CastSkill_RF", BYTES.CastPrefix, skillName)
+		task.wait(randRange(0.24, 0.38))
+	end
 end)
 
--- Auto Attacco (senza bloccare il cursore!)
+-- Auto Attacco (pausa durante skill/dash + micro-pausa ogni combo M1)
 loopToggle(MainTab, "Auto Attacco continuo (solo vicino)", "AutoAttack", function()
-    return randRange(Cfg.AttackInterval, Cfg.AttackInterval + 0.06)
+	State.ComboHits = State.ComboHits + 1
+	if State.ComboHits >= State.ComboTarget then
+		State.ComboHits = 0
+		State.ComboTarget = math.random(5, 8)
+		return randRange(0.28, 0.44)  -- Micro-pausa naturale
+	end
+	return randRange(Cfg.AttackInterval, Cfg.AttackInterval + 0.06)
 end, function()
-    if not isPlayerAlive() then return end
-    local mob, _, dist = findTargetMob()
-    if not mob or dist > Cfg.AttackRange then
-        return
-    end
-
-    local char = getCharacter()
-    local tool = char and char:FindFirstChildWhichIsA("Tool")
-    if tool then
-        pcall(function()
-            tool:Activate()
-        end)
-    end
-
-    if Cfg.UseVirtualUser and VirtualUser then
-        local cam = workspace.CurrentCamera
-        VirtualUser:CaptureController()
-        VirtualUser:ClickButton1(Vector2.zero, cam and cam.CFrame or CFrame.new())
-    end
-
-    if Cfg.UseMouse1Click and type(mouse1click) == "function" then
-        if not UserInputService:GetFocusedTextBox() then
-            pcall(mouse1click)
-        end
-    end
+	if not isPlayerAlive() then return end
+	local now = os.clock()
+	
+	-- Non attaccare durante cast skill o dash
+	if now < State.CastingUntil or now < State.DashingUntil then
+		return
+	end
+	
+	local mob, _, dist = getTarget()
+	if not mob or dist > Cfg.AttackRange then
+		return
+	end
+	
+	local char = getCharacter()
+	local tool = char and char:FindFirstChildWhichIsA("Tool")
+	if tool then
+		pcall(function()
+			tool:Activate()
+		end)
+	end
+	
+	if Cfg.UseVirtualUser and VirtualUser then
+		local cam = workspace.CurrentCamera
+		VirtualUser:CaptureController()
+		VirtualUser:ClickButton1(Vector2.zero, cam and cam.CFrame or CFrame.new())
+	end
+	
+	if Cfg.UseMouse1Click and type(mouse1click) == "function" then
+		if not UserInputService:GetFocusedTextBox() then
+			pcall(mouse1click)
+		end
+	end
 end)
 
 -- Anti-AFK
 State.Toggles["AutoAntiAFK"] = MainTab:CreateToggle({
-    Name = "Anti-AFK",
-    CurrentValue = false,
-    Flag = "AutoAntiAFK",
-    Callback = function(Value)
-        if State.AfkConn then
-            State.AfkConn:Disconnect()
-            State.AfkConn = nil
-        end
-        if not Value then return end
-        State.AfkConn = LocalPlayer.Idled:Connect(function()
-            pcall(function()
-                if VirtualUser then
-                    local cam = workspace.CurrentCamera
-                    VirtualUser:CaptureController()
-                    VirtualUser:Button2Down(Vector2.zero, cam and cam.CFrame or CFrame.new())
-                    task.wait(0.8)
-                    VirtualUser:Button2Up(Vector2.zero, cam and cam.CFrame or CFrame.new())
-                end
-            end)
-        end)
-    end,
+	Name = "Anti-AFK",
+	CurrentValue = false,
+	Flag = "AutoAntiAFK",
+	Callback = function(Value)
+		if State.AfkConn then
+			State.AfkConn:Disconnect()
+			State.AfkConn = nil
+		end
+		if not Value then return end
+		State.AfkConn = LocalPlayer.Idled:Connect(function()
+			pcall(function()
+				if VirtualUser then
+					local cam = workspace.CurrentCamera
+					VirtualUser:CaptureController()
+					VirtualUser:Button2Down(Vector2.zero, cam and cam.CFrame or CFrame.new())
+					task.wait(0.8)
+					VirtualUser:Button2Up(Vector2.zero, cam and cam.CFrame or CFrame.new())
+				end
+			end)
+		end)
+	end,
 })
 
 -- ---------------------------------------------------------------------
 -- Scheda IMPOSTAZIONI
 -- ---------------------------------------------------------------------
-SettingsTab:CreateSection("Bersaglio e Distanza")
+SettingsTab:CreateSection("Bersaglio e Posizione")
 
 FilterInput = SettingsTab:CreateInput({
-    Name = "Nome nemico (vuoto = qualsiasi vicino)",
-    CurrentValue = Cfg.TargetFilter,
-    PlaceholderText = "es. Escanor",
-    RemoveTextAfterFocusLost = false,
-    Flag = "TargetFilter",
-    Callback = function(Text)
-        Cfg.TargetFilter = tostring(Text or "")
-    end,
+	Name = "Nome nemico (vuoto = qualsiasi vicino)",
+	CurrentValue = Cfg.TargetFilter,
+	PlaceholderText = "es. Escanor",
+	RemoveTextAfterFocusLost = false,
+	Flag = "TargetFilter",
+	Callback = function(Text)
+		Cfg.TargetFilter = tostring(Text or "")
+		State.MobFolder = nil
+	end,
 })
 
 SettingsTab:CreateInput({
-    Name = "Distanza minima dal nemico (studs)",
-    CurrentValue = tostring(Cfg.CombatMinDist),
-    PlaceholderText = "es. 4.6",
-    RemoveTextAfterFocusLost = false,
-    Flag = "CombatMinDist",
-    Callback = function(Text)
-        local n = tonumber(Text)
-        if n and n >= 2 and n <= Cfg.CombatMaxDist then
-            Cfg.CombatMinDist = n
-        end
-    end,
+	Name = "Distanza minima dal nemico (studs)",
+	CurrentValue = tostring(Cfg.CombatMinDist),
+	PlaceholderText = "es. 4.6",
+	RemoveTextAfterFocusLost = false,
+	Flag = "CombatMinDist",
+	Callback = function(Text)
+		local n = tonumber(Text)
+		if n and n >= 2 and n <= Cfg.CombatMaxDist then
+			Cfg.CombatMinDist = n
+		end
+	end,
 })
 
 SettingsTab:CreateInput({
-    Name = "Distanza massima dal nemico (studs)",
-    CurrentValue = tostring(Cfg.CombatMaxDist),
-    PlaceholderText = "es. 7.2",
-    RemoveTextAfterFocusLost = false,
-    Flag = "CombatMaxDist",
-    Callback = function(Text)
-        local n = tonumber(Text)
-        if n and n >= Cfg.CombatMinDist then
-            Cfg.CombatMaxDist = n
-        end
-    end,
+	Name = "Distanza massima dal nemico (studs)",
+	CurrentValue = tostring(Cfg.CombatMaxDist),
+	PlaceholderText = "es. 7.2",
+	RemoveTextAfterFocusLost = false,
+	Flag = "CombatMaxDist",
+	Callback = function(Text)
+		local n = tonumber(Text)
+		if n and n >= Cfg.CombatMinDist then
+			Cfg.CombatMaxDist = n
+		end
+	end,
 })
 
 SettingsTab:CreateToggle({
-    Name = "Strafe leggero attorno al nemico (piu' umano)",
-    CurrentValue = Cfg.StrafeEnabled,
-    Flag = "StrafeEnabled",
-    Callback = function(Value)
-        Cfg.StrafeEnabled = Value
-    end,
+	Name = "Strafe leggero attorno al nemico",
+	CurrentValue = Cfg.StrafeEnabled,
+	Flag = "StrafeEnabled",
+	Callback = function(Value)
+		Cfg.StrafeEnabled = Value
+	end,
+})
+
+SettingsTab:CreateToggle({
+	Name = "Evita splash iniziale allo spawn (attende 1.8s a 12 studs)",
+	CurrentValue = Cfg.AvoidSpawnSplash,
+	Flag = "AvoidSpawnSplash",
+	Callback = function(Value)
+		Cfg.AvoidSpawnSplash = Value
+	end,
 })
 
 SettingsTab:CreateButton({
-    Name = "Salva posizione attuale come punto attesa",
-    Callback = function()
-        local hrp = getRoot()
-        if hrp then
-            Cfg.WaitSpot = hrp.Position
-            toast("Punto attesa", string.format("Salvato: %.0f, %.0f, %.0f", Cfg.WaitSpot.X, Cfg.WaitSpot.Y, Cfg.WaitSpot.Z))
-        else
-            toast("Punto attesa", "Personaggio non trovato.")
-        end
-    end,
+	Name = "Salva posizione attuale come punto attesa",
+	Callback = function()
+		local hrp = getRoot()
+		if hrp then
+			Cfg.WaitSpot = hrp.Position
+			toast("Punto attesa", string.format("Salvato: %.0f, %.0f, %.0f", Cfg.WaitSpot.X, Cfg.WaitSpot.Y, Cfg.WaitSpot.Z))
+		else
+			toast("Punto attesa", "Personaggio non trovato.")
+		end
+	end,
 })
 
 SettingsTab:CreateToggle({
-    Name = "Torna al punto attesa quando il boss e' morto",
-    CurrentValue = Cfg.ReturnWaitSpot,
-    Flag = "ReturnWaitSpot",
-    Callback = function(Value)
-        Cfg.ReturnWaitSpot = Value
-    end,
+	Name = "Torna al punto attesa quando il boss e' morto",
+	CurrentValue = Cfg.ReturnWaitSpot,
+	Flag = "ReturnWaitSpot",
+	Callback = function(Value)
+		Cfg.ReturnWaitSpot = Value
+	end,
 })
 
-SettingsTab:CreateSection("Velocita' e Dash")
+SettingsTab:CreateSection("Demon Mark (Trasformazione)")
 
 SettingsTab:CreateInput({
-    Name = "Soglia distanza per Dash/Sprint (studs)",
-    CurrentValue = tostring(Cfg.KnockbackDist),
-    PlaceholderText = "es. 12.5",
-    RemoveTextAfterFocusLost = false,
-    Flag = "KnockbackDist",
-    Callback = function(Text)
-        local n = tonumber(Text)
-        if n and n >= 8 then Cfg.KnockbackDist = n end
-    end,
-})
-
-SettingsTab:CreateInput({
-    Name = "Intervallo attacco M1 (secondi)",
-    CurrentValue = tostring(Cfg.AttackInterval),
-    PlaceholderText = "es. 0.16",
-    RemoveTextAfterFocusLost = false,
-    Flag = "AttackInterval",
-    Callback = function(Text)
-        local n = tonumber(Text)
-        if n and n >= 0.05 then Cfg.AttackInterval = n end
-    end,
+	Name = "Tempo respawn boss in secondi (0 = impara da solo)",
+	CurrentValue = tostring(Cfg.RespawnOverride),
+	PlaceholderText = "0",
+	RemoveTextAfterFocusLost = false,
+	Flag = "RespawnOverride",
+	Callback = function(Text)
+		local n = tonumber(Text)
+		if n and n >= 0 then Cfg.RespawnOverride = n end
+	end,
 })
 
 SettingsTab:CreateInput({
-    Name = "Pausa rotazione 3 Skill (secondi)",
-    CurrentValue = tostring(Cfg.SkillCycle),
-    PlaceholderText = "es. 1.6",
-    RemoveTextAfterFocusLost = false,
-    Flag = "SkillCycle",
-    Callback = function(Text)
-        local n = tonumber(Text)
-        if n and n >= 0.2 then Cfg.SkillCycle = n end
-    end,
+	Name = "Anticipo Demon Mark prima dello spawn (secondi max)",
+	CurrentValue = tostring(Cfg.PreMarkMax),
+	PlaceholderText = "2.8",
+	RemoveTextAfterFocusLost = false,
+	Flag = "PreMarkMax",
+	Callback = function(Text)
+		local n = tonumber(Text)
+		if n and n >= 0.5 then
+			Cfg.PreMarkMax = n
+			Cfg.PreMarkMin = math.max(0.4, n * 0.45)
+		end
+	end,
+})
+
+SettingsTab:CreateInput({
+	Name = "Ritardo spegnimento Demon Mark dopo morte (secondi)",
+	CurrentValue = tostring(Cfg.DemonOffMax),
+	PlaceholderText = "2.4",
+	RemoveTextAfterFocusLost = false,
+	Flag = "DemonOffMax",
+	Callback = function(Text)
+		local n = tonumber(Text)
+		if n and n >= 0.3 then
+			Cfg.DemonOffMax = n
+			Cfg.DemonOffMin = math.max(0.2, n * 0.45)
+		end
+	end,
+})
+
+SettingsTab:CreateSection("Velocita', Skill e Attacco")
+
+SettingsTab:CreateInput({
+	Name = "Soglia distanza per Dash/Sprint (studs)",
+	CurrentValue = tostring(Cfg.KnockbackDist),
+	PlaceholderText = "es. 12.5",
+	RemoveTextAfterFocusLost = false,
+	Flag = "KnockbackDist",
+	Callback = function(Text)
+		local n = tonumber(Text)
+		if n and n >= 8 then Cfg.KnockbackDist = n end
+	end,
+})
+
+SettingsTab:CreateInput({
+	Name = "Intervallo attacco M1 (secondi)",
+	CurrentValue = tostring(Cfg.AttackInterval),
+	PlaceholderText = "es. 0.16",
+	RemoveTextAfterFocusLost = false,
+	Flag = "AttackInterval",
+	Callback = function(Text)
+		local n = tonumber(Text)
+		if n and n >= 0.05 then Cfg.AttackInterval = n end
+	end,
+})
+
+SettingsTab:CreateInput({
+	Name = "Pausa rotazione 2 Skill (secondi)",
+	CurrentValue = tostring(Cfg.SkillCycle),
+	PlaceholderText = "es. 1.6",
+	RemoveTextAfterFocusLost = false,
+	Flag = "SkillCycle",
+	Callback = function(Text)
+		local n = tonumber(Text)
+		if n and n >= 0.2 then Cfg.SkillCycle = n end
+	end,
 })
 
 SettingsTab:CreateToggle({
-    Name = "Equip intelligente (salta se hai gia' un Tool)",
-    CurrentValue = Cfg.SmartEquip,
-    Flag = "SmartEquip",
-    Callback = function(Value)
-        Cfg.SmartEquip = Value
-    end,
+	Name = "Equip intelligente (salta se hai gia' un Tool)",
+	CurrentValue = Cfg.SmartEquip,
+	Flag = "SmartEquip",
+	Callback = function(Value)
+		Cfg.SmartEquip = Value
+	end,
 })
 
 SettingsTab:CreateToggle({
-    Name = "Usa VirtualUser per attacco (consigliato, non blocca mouse)",
-    CurrentValue = Cfg.UseVirtualUser,
-    Flag = "UseVirtualUser",
-    Callback = function(Value)
-        Cfg.UseVirtualUser = Value
-    end,
+	Name = "Usa VirtualUser per attacco (consigliato)",
+	CurrentValue = Cfg.UseVirtualUser,
+	Flag = "UseVirtualUser",
+	Callback = function(Value)
+		Cfg.UseVirtualUser = Value
+	end,
 })
 
 SettingsTab:CreateToggle({
-    Name = "Usa anche mouse1click (solo se VirtualUser non colpisce)",
-    CurrentValue = Cfg.UseMouse1Click,
-    Flag = "UseMouse1Click",
-    Callback = function(Value)
-        Cfg.UseMouse1Click = Value
-    end,
+	Name = "Usa anche mouse1click (se VirtualUser non colpisce)",
+	CurrentValue = Cfg.UseMouse1Click,
+	Flag = "UseMouse1Click",
+	Callback = function(Value)
+		Cfg.UseMouse1Click = Value
+	end,
 })
 
 -- ---------------------------------------------------------------------
@@ -910,74 +1149,82 @@ DebugTab:CreateSection("Scansione")
 local DebugLabel = DebugTab:CreateLabel("Premi il pulsante sotto vicino al nemico")
 
 DebugTab:CreateButton({
-    Name = "Scansiona mob + NetRayRemotes",
-    Callback = function()
-        local txt = scanNearby(300, true)
-        if type(setclipboard) == "function" then
-            pcall(setclipboard, txt)
-        end
-        print(txt)
-        DebugLabel:Set(txt)
-        toast("Debug", "Lista aggiornata e copiata negli appunti.")
-    end,
+	Name = "Scansiona mob + NetRayRemotes",
+	Callback = function()
+		local txt = scanNearby(300, true)
+		if type(setclipboard) == "function" then
+			pcall(setclipboard, txt)
+		end
+		print(txt)
+		DebugLabel:Set(txt)
+		toast("Debug", "Lista aggiornata e copiata negli appunti.")
+	end,
 })
 
--- Aggiornamento stato in tempo reale
+-- Aggiornamento UI in tempo reale
 task.spawn(function()
-    while State.Alive do
-        pcall(function()
-            local mob, _, dist = findTargetMob()
-            if mob then
-                local _, hp, mhp = getMobHealth(mob, true)
-                TargetLabel:Set(string.format("Bersaglio: %s | %.0f/%.0f | d=%.1f", mob.Name, hp, mhp, dist))
-            else
-                TargetLabel:Set("Bersaglio: nessuno (" .. (Cfg.TargetFilter ~= "" and Cfg.TargetFilter or "tutti") .. ")")
-            end
-            MoveLabel:Set(string.format("Stato: %s | DemonMark: %s | Sprint: %s",
-                State.MoveState,
-                State.DemonMark and "ON" or "OFF",
-                State.Sprinting and "ON" or "OFF"))
-        end)
-        task.wait(0.35)
-    end
+	while State.Alive do
+		pcall(function()
+			local now = os.clock()
+			local mob, _, dist = getTarget()
+			
+			if mob then
+				local _, hp, mhp = getMobHealth(mob, true)
+				TargetLabel:Set(string.format("Bersaglio: %s | %.0f/%.0f | d=%.1f", mob.Name, hp, mhp, dist))
+			else
+				local rTime = getRespawnDuration()
+				local nextTxt = (rTime and State.LastKillAt > 0)
+					and string.format(" | spawn tra ~%.0fs", math.max(0, (State.LastKillAt + rTime) - now))
+					or ""
+				TargetLabel:Set("Bersaglio: nessuno" .. nextTxt)
+			end
+			
+			MoveLabel:Set(string.format("%s | DM: %s | Sprint: %s | Kill: %d",
+				State.MoveState,
+				State.DemonMark and "ON" or "OFF",
+				State.Sprinting and "ON" or "OFF",
+				State.KillCount))
+		end)
+		task.wait(0.35)
+	end
 end)
 
 -- Caricamento configurazione salvata
 pcall(function()
-    Rayfield:LoadConfiguration()
+	Rayfield:LoadConfiguration()
 end)
 
 -- Arresto pulito
 GENV.__AutoArma = {
-    Stop = function()
-        State.Alive = false
-        for key in pairs(State.Running) do
-            State.Running[key] = (State.Running[key] or 0) + 1
-        end
-        if State.RotConn then
-            State.RotConn:Disconnect()
-            State.RotConn = nil
-        end
-        if State.AfkConn then
-            State.AfkConn:Disconnect()
-            State.AfkConn = nil
-        end
-        local hum = getHumanoid()
-        if hum then
-            hum.AutoRotate = true
-        end
-        task.spawn(setSprint, false)
-        task.spawn(setDemonMark, false)
-        for _, tog in pairs(State.Toggles) do
-            pcall(function()
-                tog:Set(false)
-            end)
-        end
-        pcall(function()
-            Rayfield:Destroy()
-        end)
-    end,
+	Stop = function()
+		State.Alive = false
+		for key in pairs(State.Running) do
+			State.Running[key] = (State.Running[key] or 0) + 1
+		end
+		if State.RotConn then
+			State.RotConn:Disconnect()
+			State.RotConn = nil
+		end
+		if State.AfkConn then
+			State.AfkConn:Disconnect()
+			State.AfkConn = nil
+		end
+		local hum = getHumanoid()
+		if hum then
+			hum.AutoRotate = true
+		end
+		task.spawn(setSprint, false)
+		task.spawn(setDemonMark, false)
+		for _, tog in pairs(State.Toggles) do
+			pcall(function()
+				tog:Set(false)
+			end)
+		end
+		pcall(function()
+			Rayfield:Destroy()
+		end)
+	end,
 }
 
-print("[Auto Arma Legit] Caricato correttamente.")
-toast("Auto Arma Legit", "Caricato correttamente!")
+print("[Auto Arma Legit V2] Caricato correttamente.")
+toast("Auto Arma Legit V2", "Caricato correttamente!")
