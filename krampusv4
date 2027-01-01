@@ -1,0 +1,2973 @@
+--!strict
+-- CombatTravelStandalone.client.luau
+-- File unico autonomo (LocalScript) con soli API ufficiali Roblox/Luau.
+-- Consolida: Core, DiagnosticsLogger, CharacterStateStore, RemoteTransportAdapter,
+-- UiSignalReader, CombatTravelController, IntegrationSuite, Bootstrap e TestRunner.
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local TeleportService = game:GetService("TeleportService")
+
+-- =====================================================================
+-- TIPI CONDIVISI (--!strict)
+-- =====================================================================
+
+type DiagLevel = "OFF" | "ERROR" | "WARN" | "INFO" | "TRACE"
+
+type DiagnosticsConfig = {
+	Level: DiagLevel?,
+	EchoToOutput: boolean?,
+	MaxHistory: number?,
+	CategoryFilter: { [string]: boolean }?,
+}
+
+type DiagEntry = {
+	Timestamp: number,
+	Level: DiagLevel,
+	Category: string,
+	Message: string,
+}
+
+type DiagnosticsLoggerInstance = {
+	SetLevel: (self: DiagnosticsLoggerInstance, level: DiagLevel) -> (),
+	GetLevel: (self: DiagnosticsLoggerInstance) -> DiagLevel,
+	SetEcho: (self: DiagnosticsLoggerInstance, enabled: boolean) -> (),
+	Error: (self: DiagnosticsLoggerInstance, category: string, message: string) -> (),
+	Warn: (self: DiagnosticsLoggerInstance, category: string, message: string) -> (),
+	Info: (self: DiagnosticsLoggerInstance, category: string, message: string) -> (),
+	Trace: (self: DiagnosticsLoggerInstance, category: string, message: string) -> (),
+	GetHistory: (self: DiagnosticsLoggerInstance) -> { DiagEntry },
+	ClearHistory: (self: DiagnosticsLoggerInstance) -> (),
+	FormatSummary: (self: DiagnosticsLoggerInstance, maxLines: number?) -> string,
+}
+
+type CombatPhase =
+	"IDLE"
+	| "DM_ACTIVATING"
+	| "DEMON_MARK"
+	| "DM_DEACTIVATING"
+	| "AXE_EQUIPPING"
+	| "AXE_WINDOW"
+	| "KI_HEAL_CASTING"
+	| "HOPPING"
+
+type DestinationStep =
+	"IDLE"
+	| "INTERACT_BEACON"
+	| "SELECT_EVENT"
+	| "LIST_DESTINATIONS"
+	| "JOIN_REQUESTED"
+	| "TELEPORT_CONFIRMED"
+	| "FAILED"
+
+type TransportAdapter = {
+	InvokeAction: (self: TransportAdapter, remoteName: string, payload: any) -> (boolean, any),
+}
+
+type CharacterSnapshot = {
+	Character: Model?,
+	Root: BasePart?,
+	Humanoid: Humanoid?,
+	Alive: boolean,
+	CanMove: boolean,
+	BlockReason: string?,
+}
+
+type CoreConfig = {
+	KiHealHpThreshold: number,
+	KiHealMinKiRatio: number,
+	KiHealMinStaminaRatio: number,
+	KiHealCooldownSec: number,
+	KiHealCastLockSec: number,
+	DmInFlightTimeoutSec: number,
+	DmExpireConfirmSec: number,
+	DmRetryCooldownSec: number,
+	AllowHiddenHudDm: boolean,
+	AxeEquipRetrySec: number,
+	AxeAttackIntervalSec: number,
+	DashImpulseSpeed: number,
+	DashDurationSec: number,
+	DashCooldownSec: number,
+	TurnResponsiveness: number,
+	TargetEventName: string,
+	AllowNilServerResponse: boolean,
+	TeleportConfirmTimeoutSec: number,
+}
+
+type CoreState = {
+	CombatPhase: CombatPhase,
+	TransitionGen: number,
+	PhaseChangedAt: number,
+	InFlightUntil: number,
+	BusyCastUntil: number,
+	DmExpireSeenSince: number,
+	NextDmAttemptAt: number,
+	AxeEquippedConfirmed: boolean,
+	EquipInFlight: boolean,
+	EquipInFlightUntil: number,
+	LastEquipAttemptAt: number,
+	NextAttackAt: number,
+	KiHealNextReadyAt: number,
+	KiHealCount: number,
+	DashInFlight: boolean,
+	LastDashAt: number,
+	DashingUntil: number,
+	HopInFlight: boolean,
+	DestinationStep: DestinationStep,
+	TeleportState: Enum.TeleportState?,
+	LastError: string?,
+}
+
+type DemonMarkRemotes = {
+	CastRemote: string,
+	DemonMarkOnPayload: any,
+	DemonMarkOffPayload: any,
+	WeaponRemote: string,
+	EquipAxePayload: any,
+	ExpectedAxeName: string?,
+	RingReadyYellow: boolean,
+	RingDrained: boolean,
+	HudVisible: boolean,
+}
+
+type DestinationRemotes = {
+	BeaconRemote: string,
+	AttuneEventPayload: any,
+	ServersRemote: string,
+	ListEventServersPayload: any,
+	JoinServerPayloadBuilder: (serverId: string) -> any,
+	JoinRemote: string?,
+}
+
+type UiSignals = {
+	HudVisible: boolean,
+	RingReadyYellow: boolean,
+	RingDrained: boolean,
+	KiHealCooldownActive: boolean,
+	KiHealCooldownLeftSec: number,
+}
+
+type CharacterStateStoreInstance = {
+	Bind: (self: CharacterStateStoreInstance) -> (),
+	BindCharacterModel: (self: CharacterStateStoreInstance, char: Model?) -> (),
+	RefreshSnapshot: (self: CharacterStateStoreInstance) -> CharacterSnapshot,
+	GetCoreState: (self: CharacterStateStoreInstance) -> CoreState,
+	GetSnapshot: (self: CharacterStateStoreInstance) -> CharacterSnapshot,
+	GetResourceRatios: (self: CharacterStateStoreInstance) -> (number?, number?),
+	GetUiSignals: (self: CharacterStateStoreInstance) -> UiSignals,
+	SetUiSignals: (self: CharacterStateStoreInstance, signals: UiSignals) -> (),
+	GetConnectionCount: (self: CharacterStateStoreInstance) -> number,
+	ResetToIdle: (self: CharacterStateStoreInstance, reason: string) -> (),
+	Destroy: (self: CharacterStateStoreInstance) -> (),
+}
+
+type MockInvoker = (remoteName: string, payload: any) -> (boolean, any)
+
+type TransportConfig = {
+	RemoteRoot: Instance?,
+	TimeoutSec: number?,
+	MockInvoker: MockInvoker?,
+}
+
+type RemoteTransportAdapterInstance = {
+	InvokeAction: (self: RemoteTransportAdapterInstance, remoteName: string, payload: any) -> (boolean, any),
+	HasRemote: (self: RemoteTransportAdapterInstance, remoteName: string) -> boolean,
+	SetTimeout: (self: RemoteTransportAdapterInstance, timeoutSec: number) -> (),
+	Destroy: (self: RemoteTransportAdapterInstance) -> (),
+}
+
+type UiReaderConfig = {
+	SkillBarPath: { string }?,
+	DemonMarkSlotName: string?,
+	KiHealSlotName: string?,
+	DiscoverIntervalSec: number?,
+	YellowConfirmSec: number?,
+	IgnoredHotkeyTexts: { [string]: boolean }?,
+}
+
+type UiSignalReaderInstance = {
+	SetGuiRootOverride: (self: UiSignalReaderInstance, root: Instance?) -> (),
+	Discover: (self: UiSignalReaderInstance) -> (),
+	Tick: (self: UiSignalReaderInstance, now: number) -> UiSignals,
+	FindEventButton: (self: UiSignalReaderInstance, eventName: string) -> GuiButton?,
+	Destroy: (self: UiSignalReaderInstance) -> (),
+}
+
+type RemoteContractConfig = {
+	CastSkillRemote: string,
+	WeaponRequestRemote: string,
+	DodgeRemote: string,
+	KiHealPayload: any,
+	DemonMarkOnPayload: any,
+	DemonMarkOffPayload: any,
+	EquipAxePayload: any,
+	DashPayloadBuilder: ((dirXZ: Vector3) -> any)?,
+	ExpectedAxeName: string?,
+	Destination: DestinationRemotes?,
+}
+
+type ControllerConfig = {
+	CoreConfig: CoreConfig?,
+	Diagnostics: DiagnosticsConfig?,
+	Transport: TransportConfig?,
+	UiReader: UiReaderConfig?,
+	RemoteContract: RemoteContractConfig?,
+	BindHeartbeat: boolean?,
+	AutoKiHealEnabled: boolean?,
+	CombatFsmEnabled: boolean?,
+	MovementEnabled: boolean?,
+	OnAttackReady: (() -> ())?,
+}
+
+type CombatTravelControllerInstance = {
+	GetBootOrder: (self: CombatTravelControllerInstance) -> { string },
+	GetStore: (self: CombatTravelControllerInstance) -> CharacterStateStoreInstance,
+	GetLogger: (self: CombatTravelControllerInstance) -> DiagnosticsLoggerInstance,
+	GetUiReader: (self: CombatTravelControllerInstance) -> UiSignalReaderInstance,
+	GetTransport: (self: CombatTravelControllerInstance) -> RemoteTransportAdapterInstance,
+	SetMovementEnabled: (self: CombatTravelControllerInstance, enabled: boolean) -> (),
+	SetMovementTarget: (self: CombatTravelControllerInstance, dirXZ: Vector3?, lookTargetPos: Vector3?) -> (),
+	SetAutoKiHealEnabled: (self: CombatTravelControllerInstance, enabled: boolean) -> (),
+	SetCombatFsmEnabled: (self: CombatTravelControllerInstance, enabled: boolean) -> (),
+	TriggerDash: (self: CombatTravelControllerInstance, dirXZ: Vector3) -> (boolean, string?),
+	RequestDestinationHop: (self: CombatTravelControllerInstance, selectedServerId: string?, placeIdForTeleport: number?) -> (boolean, string),
+	StepOnce: (self: CombatTravelControllerInstance) -> (),
+	IsDestroyed: (self: CombatTravelControllerInstance) -> boolean,
+	Destroy: (self: CombatTravelControllerInstance) -> (),
+}
+
+type TestCaseResult = {
+	Name: string,
+	Status: "PASS" | "FAIL" | "SKIP",
+	Detail: string,
+}
+
+-- =====================================================================
+-- CONFIGURAZIONE CENTRALE (INCLUSA MODALITA' TEST)
+-- =====================================================================
+
+local RUNTIME_CONFIG = {
+	-- Impostare true (oppure l'attributo RunCombatTests = true su script o LocalPlayer) per eseguire la suite all'avvio.
+	TestMode = false,
+	-- Se true, avvia il controller operativo anche dopo l'esecuzione dei test (se LocalPlayer e' presente).
+	StartControllerAfterTests = false,
+	-- Avvia il controller operativo quando TestMode e' false.
+	StartControllerOnBoot = true,
+	DiagnosticsLevel = "INFO" :: DiagLevel,
+	DiagnosticsEcho = true,
+	DiagnosticsMaxHistory = 150,
+	TransportTimeoutSec = 1.25,
+	MovementEnabled = false,
+	AutoKiHealEnabled = false,
+	CombatFsmEnabled = false,
+	-- Contratti remoti lasciati neutri/vuoti: compilare solo con i nomi e payload reali dell'esperienza autorizzata.
+	RemoteContract = {
+		CastSkillRemote = "",
+		WeaponRequestRemote = "",
+		DodgeRemote = "",
+		KiHealPayload = nil,
+		DemonMarkOnPayload = nil,
+		DemonMarkOffPayload = nil,
+		EquipAxePayload = nil,
+		DashPayloadBuilder = nil :: ((dirXZ: Vector3) -> any)?,
+		ExpectedAxeName = nil :: string?,
+		Destination = nil :: DestinationRemotes?,
+	},
+}
+
+-- =====================================================================
+-- [1] CORE (CombatAndTravelCore)
+-- =====================================================================
+
+local Core = (function()
+	local BLOCKED_HUMANOID_STATES: { [Enum.HumanoidStateType]: boolean } = {
+		[Enum.HumanoidStateType.Dead] = true,
+		[Enum.HumanoidStateType.Physics] = true,
+		[Enum.HumanoidStateType.Ragdoll] = true,
+		[Enum.HumanoidStateType.Seated] = true,
+		[Enum.HumanoidStateType.PlatformStanding] = true,
+		[Enum.HumanoidStateType.FallingDown] = true,
+	}
+
+	local function invokeSafe(transport: TransportAdapter, remoteName: string, payload: any): (boolean, any)
+		local netOk = false
+		local netRes: any = nil
+		local callOk = pcall(function()
+			netOk, netRes = transport:InvokeAction(remoteName, payload)
+		end)
+		if not callOk then
+			return false, nil
+		end
+		return netOk == true, netRes
+	end
+
+	local function readRatioAttr(char: Model, currentKeys: { string }, maxKeys: { string }): number?
+		local curVal: number? = nil
+		local maxVal: number? = nil
+
+		for _, k in ipairs(currentKeys) do
+			local v = char:GetAttribute(k)
+			if type(v) == "number" then
+				curVal = v
+				break
+			end
+		end
+
+		for _, k in ipairs(maxKeys) do
+			local v = char:GetAttribute(k)
+			if type(v) == "number" and v > 0 then
+				maxVal = v
+				break
+			end
+		end
+
+		if curVal ~= nil and maxVal ~= nil then
+			return math.clamp(curVal / maxVal, 0, 1)
+		end
+		return nil
+	end
+
+	local function getOrCreateAttachment(root: BasePart, attachmentName: string): Attachment
+		local existing = root:FindFirstChild(attachmentName)
+		if existing and existing:IsA("Attachment") then
+			return existing
+		end
+		local newAtt = Instance.new("Attachment")
+		newAtt.Name = attachmentName
+		newAtt.Parent = root
+		return newAtt
+	end
+
+	local function ensureYawConstraint(root: BasePart): AlignOrientation
+		local existing = root:FindFirstChild("CombatYawAlign")
+		if existing and existing:IsA("AlignOrientation") then
+			return existing
+		end
+
+		local targetAtt = getOrCreateAttachment(root, "CombatYawAttachment")
+		local align = Instance.new("AlignOrientation")
+		align.Name = "CombatYawAlign"
+		align.Mode = Enum.OrientationAlignmentMode.OneAttachment
+		align.Attachment0 = targetAtt
+		align.RigidityEnabled = false
+		align.MaxTorque = 25000
+		align.Responsiveness = 35
+		align.Parent = root
+		return align
+	end
+
+	local function IsGuiHierarchyVisible(gui: GuiObject): boolean
+		local cur: Instance? = gui
+		while cur ~= nil do
+			if cur:IsA("LayerCollector") then
+				return cur.Enabled
+			end
+			if cur:IsA("GuiObject") and not cur.Visible then
+				return false
+			end
+			cur = cur.Parent
+		end
+		return false
+	end
+
+	local function GetResourceRatios(char: Model?): (number?, number?)
+		if not char then
+			return nil, nil
+		end
+		local kiRatio = readRatioAttr(char, { "Ki", "CurrentKi", "Mana", "CurrentMana" }, { "MaxKi", "MaxMana" })
+		local stamRatio = readRatioAttr(char, { "Stamina", "CurrentStamina", "Energy" }, { "MaxStamina", "MaxEnergy" })
+		return kiRatio, stamRatio
+	end
+
+	local function DefaultConfig(): CoreConfig
+		return {
+			KiHealHpThreshold = 0.50,
+			KiHealMinKiRatio = 0.10,
+			KiHealMinStaminaRatio = 0.05,
+			KiHealCooldownSec = 8.0,
+			KiHealCastLockSec = 0.65,
+			DmInFlightTimeoutSec = 1.50,
+			DmExpireConfirmSec = 0.45,
+			DmRetryCooldownSec = 0.75,
+			AllowHiddenHudDm = false,
+			AxeEquipRetrySec = 0.55,
+			AxeAttackIntervalSec = 0.14,
+			DashImpulseSpeed = 58,
+			DashDurationSec = 0.18,
+			DashCooldownSec = 0.50,
+			TurnResponsiveness = 35,
+			TargetEventName = "Christmas Event",
+			AllowNilServerResponse = false,
+			TeleportConfirmTimeoutSec = 6.0,
+		}
+	end
+
+	local function NewState(): CoreState
+		return {
+			CombatPhase = "IDLE",
+			TransitionGen = 0,
+			PhaseChangedAt = os.clock(),
+			InFlightUntil = 0,
+			BusyCastUntil = 0,
+			DmExpireSeenSince = 0,
+			NextDmAttemptAt = 0,
+			AxeEquippedConfirmed = false,
+			EquipInFlight = false,
+			EquipInFlightUntil = 0,
+			LastEquipAttemptAt = 0,
+			NextAttackAt = 0,
+			KiHealNextReadyAt = 0,
+			KiHealCount = 0,
+			DashInFlight = false,
+			LastDashAt = 0,
+			DashingUntil = 0,
+			HopInFlight = false,
+			DestinationStep = "IDLE",
+			TeleportState = nil,
+			LastError = nil,
+		}
+	end
+
+	local function IsServerSuccess(res: any, allowNil: boolean?): boolean
+		if res == nil then
+			return allowNil == true
+		end
+		if type(res) == "boolean" then
+			return res
+		end
+		if type(res) == "table" then
+			if type(res.Success) == "boolean" then
+				return res.Success
+			end
+			if type(res.Ok) == "boolean" then
+				return res.Ok
+			end
+			if type(res.success) == "boolean" then
+				return res.success
+			end
+			if type(res.ok) == "boolean" then
+				return res.ok
+			end
+		end
+		return false
+	end
+
+	local function ClearYawConstraint(root: BasePart?)
+		if not root then
+			return
+		end
+		local align = root:FindFirstChild("CombatYawAlign")
+		if align then
+			align:Destroy()
+		end
+		local att = root:FindFirstChild("CombatYawAttachment")
+		if att then
+			att:Destroy()
+		end
+	end
+
+	local function CleanupCharacterPhysics(char: Model?, root: BasePart?, hum: Humanoid?)
+		if hum then
+			hum.AutoRotate = true
+			hum:Move(Vector3.zero, false)
+		end
+		local targetRoot = root
+		if not targetRoot and char then
+			local hrp = char:FindFirstChild("HumanoidRootPart")
+			if hrp and hrp:IsA("BasePart") then
+				targetRoot = hrp
+			elseif char.PrimaryPart then
+				targetRoot = char.PrimaryPart
+			end
+		end
+		if targetRoot then
+			ClearYawConstraint(targetRoot)
+			local dashLv = targetRoot:FindFirstChild("CombatDashVelocity")
+			if dashLv then
+				dashLv:Destroy()
+			end
+			local dashAtt = targetRoot:FindFirstChild("CombatDashAttachment")
+			if dashAtt then
+				dashAtt:Destroy()
+			end
+		end
+	end
+
+	local function ForceResetToIdle(state: CoreState, root: BasePart?, reason: string?)
+		state.TransitionGen += 1
+		state.CombatPhase = "IDLE"
+		state.PhaseChangedAt = os.clock()
+		state.InFlightUntil = 0
+		state.BusyCastUntil = 0
+		state.DmExpireSeenSince = 0
+		state.NextDmAttemptAt = 0
+		state.AxeEquippedConfirmed = false
+		state.EquipInFlight = false
+		state.EquipInFlightUntil = 0
+		state.DashInFlight = false
+		state.DashingUntil = 0
+		state.HopInFlight = false
+		state.LastError = reason
+		ClearYawConstraint(root)
+		if root then
+			local dashLv = root:FindFirstChild("CombatDashVelocity")
+			if dashLv then
+				dashLv:Destroy()
+			end
+			local dashAtt = root:FindFirstChild("CombatDashAttachment")
+			if dashAtt then
+				dashAtt:Destroy()
+			end
+		end
+	end
+
+	local function GetCharacterSnapshotFromModel(char: Model?): CharacterSnapshot
+		if not char or not char.Parent then
+			return {
+				Character = nil,
+				Root = nil,
+				Humanoid = nil,
+				Alive = false,
+				CanMove = false,
+				BlockReason = "NO_CHARACTER",
+			}
+		end
+
+		local hum = char:FindFirstChildOfClass("Humanoid")
+		local rootPart: BasePart? = nil
+		local hrp = char:FindFirstChild("HumanoidRootPart")
+		if hrp and hrp:IsA("BasePart") then
+			rootPart = hrp
+		elseif char.PrimaryPart then
+			rootPart = char.PrimaryPart
+		end
+
+		if not hum or not rootPart then
+			return {
+				Character = char,
+				Root = rootPart,
+				Humanoid = hum,
+				Alive = false,
+				CanMove = false,
+				BlockReason = "MISSING_HUM_OR_ROOT",
+			}
+		end
+
+		local humState = hum:GetState()
+		if hum.Health <= 0 or humState == Enum.HumanoidStateType.Dead then
+			return {
+				Character = char,
+				Root = rootPart,
+				Humanoid = hum,
+				Alive = false,
+				CanMove = false,
+				BlockReason = "DEAD",
+			}
+		end
+
+		if rootPart.Anchored then
+			return {
+				Character = char,
+				Root = rootPart,
+				Humanoid = hum,
+				Alive = true,
+				CanMove = false,
+				BlockReason = "ROOT_ANCHORED",
+			}
+		end
+
+		if hum.PlatformStand or hum.Sit or BLOCKED_HUMANOID_STATES[humState] then
+			return {
+				Character = char,
+				Root = rootPart,
+				Humanoid = hum,
+				Alive = true,
+				CanMove = false,
+				BlockReason = "HUMANOID_STATE_" .. humState.Name,
+			}
+		end
+
+		if hum.WalkSpeed <= 0.1 then
+			return {
+				Character = char,
+				Root = rootPart,
+				Humanoid = hum,
+				Alive = true,
+				CanMove = false,
+				BlockReason = "WALKSPEED_ZERO",
+			}
+		end
+
+		for _, attrName in ipairs({ "Stunned", "ActionLock", "NoMove", "Casting" }) do
+			if char:GetAttribute(attrName) == true then
+				return {
+					Character = char,
+					Root = rootPart,
+					Humanoid = hum,
+					Alive = true,
+					CanMove = false,
+					BlockReason = "ATTR_" .. attrName,
+				}
+			end
+		end
+
+		return {
+			Character = char,
+			Root = rootPart,
+			Humanoid = hum,
+			Alive = true,
+			CanMove = true,
+			BlockReason = nil,
+		}
+	end
+
+	local function GetCharacterSnapshot(player: Player): CharacterSnapshot
+		return GetCharacterSnapshotFromModel(player.Character)
+	end
+
+	local function IsManualMoveInputActive(): boolean
+		if UserInputService:GetFocusedTextBox() ~= nil then
+			return false
+		end
+		return UserInputService:IsKeyDown(Enum.KeyCode.W)
+			or UserInputService:IsKeyDown(Enum.KeyCode.A)
+			or UserInputService:IsKeyDown(Enum.KeyCode.S)
+			or UserInputService:IsKeyDown(Enum.KeyCode.D)
+			or UserInputService:IsKeyDown(Enum.KeyCode.Up)
+			or UserInputService:IsKeyDown(Enum.KeyCode.Down)
+			or UserInputService:IsKeyDown(Enum.KeyCode.Left)
+			or UserInputService:IsKeyDown(Enum.KeyCode.Right)
+	end
+
+	local function ApplyCombatFacing(snap: CharacterSnapshot, lookTargetPos: Vector3?, cfg: CoreConfig)
+		local hum = snap.Humanoid
+		local root = snap.Root
+		if not hum or not root or not snap.Alive then
+			return
+		end
+
+		if not lookTargetPos or not snap.CanMove then
+			hum.AutoRotate = true
+			local align = root:FindFirstChild("CombatYawAlign")
+			if align and align:IsA("AlignOrientation") then
+				align.Enabled = false
+			end
+			return
+		end
+
+		local flatDir = Vector3.new(lookTargetPos.X - root.Position.X, 0, lookTargetPos.Z - root.Position.Z)
+		if flatDir.Magnitude < 0.5 then
+			return
+		end
+
+		hum.AutoRotate = false
+		local align = ensureYawConstraint(root)
+		align.Responsiveness = cfg.TurnResponsiveness
+		align.CFrame = CFrame.lookAt(Vector3.zero, flatDir.Unit)
+		align.Enabled = true
+	end
+
+	local function StepMovement(snap: CharacterSnapshot, desiredDirXZ: Vector3, isManualInputActive: boolean)
+		local hum = snap.Humanoid
+		if not hum then
+			return
+		end
+
+		if isManualInputActive then
+			return
+		end
+
+		if not snap.CanMove or desiredDirXZ.Magnitude < 0.05 then
+			hum:Move(Vector3.zero, false)
+			return
+		end
+
+		local flat = Vector3.new(desiredDirXZ.X, 0, desiredDirXZ.Z)
+		if flat.Magnitude < 0.05 then
+			hum:Move(Vector3.zero, false)
+			return
+		end
+		hum:Move(flat.Unit, false)
+	end
+
+	local function ExecutePhysicalDash(
+		snap: CharacterSnapshot,
+		state: CoreState,
+		cfg: CoreConfig,
+		dashDirXZ: Vector3,
+		transport: TransportAdapter?,
+		dashRemoteName: string?,
+		dashPayload: any?
+	): (boolean, string?)
+		local now = os.clock()
+		if state.DashInFlight then
+			return false, "DASH_IN_FLIGHT"
+		end
+		if not snap.CanMove or not snap.Root or not snap.Character then
+			return false, snap.BlockReason or "CANNOT_MOVE"
+		end
+		if now < state.DashingUntil or (now - state.LastDashAt) < cfg.DashCooldownSec then
+			return false, "DASH_COOLDOWN"
+		end
+
+		local flatDir = Vector3.new(dashDirXZ.X, 0, dashDirXZ.Z)
+		if flatDir.Magnitude < 0.1 then
+			return false, "INVALID_DIRECTION"
+		end
+		local dirUnit = flatDir.Unit
+		local myGen = state.TransitionGen
+
+		if transport and dashRemoteName and dashRemoteName ~= "" then
+			state.DashInFlight = true
+			local ok, res = invokeSafe(transport, dashRemoteName, dashPayload)
+			state.DashInFlight = false
+
+			if state.TransitionGen ~= myGen then
+				return false, "STATE_RESET_DURING_DASH"
+			end
+			if not ok or not IsServerSuccess(res, cfg.AllowNilServerResponse) then
+				return false, "SERVER_REJECTED_DASH"
+			end
+		end
+
+		local liveSnap = GetCharacterSnapshotFromModel(snap.Character)
+		if not liveSnap.CanMove or not liveSnap.Root then
+			return false, liveSnap.BlockReason or "CANNOT_MOVE_AFTER_RPC"
+		end
+
+		local root = liveSnap.Root
+		local oldLv = root:FindFirstChild("CombatDashVelocity")
+		if oldLv then
+			oldLv:Destroy()
+		end
+
+		local targetAtt = getOrCreateAttachment(root, "CombatDashAttachment")
+		local lv = Instance.new("LinearVelocity")
+		lv.Name = "CombatDashVelocity"
+		lv.Attachment0 = targetAtt
+		lv.RelativeTo = Enum.ActuatorRelativeTo.World
+		lv.VelocityConstraintMode = Enum.VelocityConstraintMode.Plane
+		lv.ForceLimitMode = Enum.ForceLimitMode.Magnitude
+		lv.PrimaryTangentAxis = Vector3.new(1, 0, 0)
+		lv.SecondaryTangentAxis = Vector3.new(0, 0, 1)
+		lv.MaxForce = 45000
+		lv.PlaneVelocity = Vector2.new(dirUnit.X * cfg.DashImpulseSpeed, dirUnit.Z * cfg.DashImpulseSpeed)
+		lv.Parent = root
+
+		local applyNow = os.clock()
+		state.LastDashAt = applyNow
+		state.DashingUntil = applyNow + cfg.DashDurationSec
+
+		task.delay(cfg.DashDurationSec, function()
+			if lv.Parent then
+				lv:Destroy()
+			end
+		end)
+
+		return true, nil
+	end
+
+	local function TryCastKiHeal(
+		snap: CharacterSnapshot,
+		state: CoreState,
+		cfg: CoreConfig,
+		transport: TransportAdapter,
+		castRemoteName: string,
+		kiHealPayload: any,
+		uiCooldownActive: boolean,
+		uiCooldownLeftSec: number?
+	): (boolean, string)
+		local now = os.clock()
+		local hum = snap.Humanoid
+		local char = snap.Character
+
+		if not snap.Alive or not hum or not char then
+			return false, "NOT_ALIVE"
+		end
+
+		if castRemoteName == "" then
+			return false, "MISSING_REMOTE_CONTRACT"
+		end
+
+		if state.CombatPhase == "HOPPING"
+			or state.CombatPhase == "DM_ACTIVATING"
+			or state.CombatPhase == "DEMON_MARK"
+			or state.CombatPhase == "DM_DEACTIVATING"
+			or state.CombatPhase == "KI_HEAL_CASTING"
+		then
+			return false, "INCOMPATIBLE_PHASE_" .. state.CombatPhase
+		end
+
+		if state.DashInFlight or state.EquipInFlight or now < state.DashingUntil or now < state.InFlightUntil or now < state.BusyCastUntil then
+			return false, "BUSY_OR_DASHING"
+		end
+
+		if uiCooldownActive then
+			if uiCooldownLeftSec and uiCooldownLeftSec > 0 then
+				state.KiHealNextReadyAt = math.max(state.KiHealNextReadyAt, now + uiCooldownLeftSec)
+			end
+			return false, "UI_COOLDOWN"
+		end
+
+		if now < state.KiHealNextReadyAt then
+			return false, "LOCAL_COOLDOWN"
+		end
+
+		local maxHp = math.max(1, hum.MaxHealth)
+		if (hum.Health / maxHp) >= cfg.KiHealHpThreshold then
+			return false, "HP_ABOVE_THRESHOLD"
+		end
+
+		local kiRatio, stamRatio = GetResourceRatios(char)
+		if kiRatio ~= nil and kiRatio < cfg.KiHealMinKiRatio then
+			return false, "INSUFFICIENT_KI"
+		end
+		if stamRatio ~= nil and stamRatio < cfg.KiHealMinStaminaRatio then
+			return false, "INSUFFICIENT_STAMINA"
+		end
+
+		local prevPhase = state.CombatPhase
+		local myGen = state.TransitionGen
+		state.CombatPhase = "KI_HEAL_CASTING"
+		state.PhaseChangedAt = now
+		state.InFlightUntil = now + cfg.DmInFlightTimeoutSec
+
+		local ok, res = invokeSafe(transport, castRemoteName, kiHealPayload)
+		local finishNow = os.clock()
+
+		if state.TransitionGen ~= myGen then
+			return false, "ABORTED_BY_RESET"
+		end
+
+		state.InFlightUntil = 0
+
+		if state.CombatPhase == "HOPPING" then
+			return false, "ABORTED_BY_HOP"
+		end
+
+		local liveSnap = GetCharacterSnapshotFromModel(char)
+		if not liveSnap.Alive then
+			state.CombatPhase = "IDLE"
+			state.PhaseChangedAt = finishNow
+			return false, "DIED_DURING_CAST"
+		end
+
+		if not ok or not IsServerSuccess(res, cfg.AllowNilServerResponse) then
+			state.CombatPhase = prevPhase
+			state.PhaseChangedAt = finishNow
+			state.KiHealNextReadyAt = finishNow + 1.0
+			return false, "SERVER_REJECTED_OR_NET_FAIL"
+		end
+
+		state.KiHealCount += 1
+		state.KiHealNextReadyAt = finishNow + cfg.KiHealCooldownSec
+		state.BusyCastUntil = finishNow + cfg.KiHealCastLockSec
+		state.CombatPhase = prevPhase
+		state.PhaseChangedAt = finishNow
+		return true, "CAST_CONFIRMED"
+	end
+
+	local function IsDemonMarkAttrActive(char: Model?): (boolean, boolean)
+		if not char then
+			return false, false
+		end
+		for _, attr in ipairs({ "DemonMark", "DemonMarkActive", "Transformed", "MarkActive" }) do
+			local v = char:GetAttribute(attr)
+			if type(v) == "boolean" then
+				return true, v
+			end
+		end
+		return false, false
+	end
+
+	local function IsAxeEquipped(char: Model?, expectedToolName: string?): boolean
+		if not char then
+			return false
+		end
+		local sawExplicitBool = false
+		for _, attr in ipairs({ "AxeEquipped", "WeaponEquipped", "Equipped" }) do
+			local v = char:GetAttribute(attr)
+			if type(v) == "boolean" then
+				sawExplicitBool = true
+				if v == true then
+					return true
+				end
+			end
+		end
+
+		if expectedToolName ~= nil then
+			for _, child in ipairs(char:GetChildren()) do
+				if child:IsA("Tool") and child.Name == expectedToolName then
+					return true
+				end
+			end
+			return false
+		end
+
+		if sawExplicitBool then
+			return false
+		end
+
+		for _, child in ipairs(char:GetChildren()) do
+			if child:IsA("Tool") then
+				return true
+			end
+		end
+		return false
+	end
+
+	local function StepDemonMarkAxeFsm(
+		snap: CharacterSnapshot,
+		state: CoreState,
+		cfg: CoreConfig,
+		transport: TransportAdapter,
+		remotes: DemonMarkRemotes,
+		onAttackReady: () -> ()
+	): (CombatPhase, string?)
+		local now = os.clock()
+		if state.CombatPhase == "HOPPING" then
+			return state.CombatPhase, nil
+		end
+
+		if (state.CombatPhase == "DM_ACTIVATING"
+			or state.CombatPhase == "DM_DEACTIVATING"
+			or state.CombatPhase == "KI_HEAL_CASTING")
+			and state.InFlightUntil > 0
+			and now >= state.InFlightUntil
+		then
+			state.TransitionGen += 1
+			state.InFlightUntil = 0
+			state.CombatPhase = "IDLE"
+			state.PhaseChangedAt = now
+			state.LastError = "INFLIGHT_TIMEOUT_RECOVERED"
+			return state.CombatPhase, state.LastError
+		end
+
+		if state.EquipInFlight and state.EquipInFlightUntil > 0 and now >= state.EquipInFlightUntil then
+			state.TransitionGen += 1
+			state.EquipInFlight = false
+			state.EquipInFlightUntil = 0
+			state.LastError = "EQUIP_TIMEOUT_RECOVERED"
+		end
+
+		if state.CombatPhase == "KI_HEAL_CASTING" or state.CombatPhase == "DM_ACTIVATING" or state.CombatPhase == "DM_DEACTIVATING" then
+			return state.CombatPhase, "TRANSITION_BUSY"
+		end
+
+		if not snap.Alive or not snap.Character then
+			if state.CombatPhase ~= "IDLE" then
+				ForceResetToIdle(state, snap.Root, "CHARACTER_DEAD")
+			end
+			return state.CombatPhase, "NOT_ALIVE"
+		end
+
+		local char = snap.Character
+		local hasAttr, attrActive = IsDemonMarkAttrActive(char)
+
+		if state.CombatPhase == "DEMON_MARK" then
+			state.AxeEquippedConfirmed = false
+
+			local endedByAttr = hasAttr and (not attrActive)
+			local endedByUi = (not hasAttr)
+				and remotes.HudVisible
+				and remotes.RingDrained
+				and (not remotes.RingReadyYellow)
+				and ((now - state.PhaseChangedAt) >= 2.5)
+
+			if endedByAttr or endedByUi then
+				if state.DmExpireSeenSince == 0 then
+					state.DmExpireSeenSince = now
+				elseif (now - state.DmExpireSeenSince) >= cfg.DmExpireConfirmSec then
+					state.DmExpireSeenSince = 0
+					local myGen = state.TransitionGen
+					state.CombatPhase = "DM_DEACTIVATING"
+					state.PhaseChangedAt = now
+					state.InFlightUntil = now + cfg.DmInFlightTimeoutSec
+
+					local okOff, _ = invokeSafe(transport, remotes.CastRemote, remotes.DemonMarkOffPayload)
+					local afterOff = os.clock()
+
+					if state.TransitionGen ~= myGen or state.CombatPhase == "HOPPING" then
+						return state.CombatPhase, "DEACTIVATE_ABORTED"
+					end
+
+					state.InFlightUntil = 0
+
+					local liveSnap = GetCharacterSnapshotFromModel(char)
+					if not liveSnap.Alive then
+						ForceResetToIdle(state, liveSnap.Root, "DIED_DURING_DM_OFF")
+						return state.CombatPhase, state.LastError
+					end
+
+					local stillHasAttr, stillAttrActive = IsDemonMarkAttrActive(char)
+					if not okOff and stillHasAttr and stillAttrActive then
+						state.CombatPhase = "DEMON_MARK"
+						state.PhaseChangedAt = afterOff
+						state.LastError = "DM_OFF_NET_FAIL_STILL_ACTIVE"
+						return state.CombatPhase, state.LastError
+					end
+
+					state.CombatPhase = "AXE_EQUIPPING"
+					state.PhaseChangedAt = afterOff
+					return state.CombatPhase, "SWITCHED_TO_AXE_EQUIPPING"
+				end
+			else
+				state.DmExpireSeenSince = 0
+			end
+			return state.CombatPhase, nil
+		end
+
+		local dmVisualReady = remotes.HudVisible and remotes.RingReadyYellow
+		local canTryDemonMark = (state.CombatPhase == "IDLE" or state.CombatPhase == "AXE_WINDOW" or state.CombatPhase == "AXE_EQUIPPING")
+			and remotes.CastRemote ~= ""
+			and (dmVisualReady or cfg.AllowHiddenHudDm)
+			and not state.EquipInFlight
+			and not state.DashInFlight
+			and now >= state.BusyCastUntil
+			and now >= state.NextDmAttemptAt
+
+		if canTryDemonMark then
+			local prevPhase = state.CombatPhase
+			local myGen = state.TransitionGen
+			state.CombatPhase = "DM_ACTIVATING"
+			state.PhaseChangedAt = now
+			state.InFlightUntil = now + cfg.DmInFlightTimeoutSec
+
+			local okOn, resOn = invokeSafe(transport, remotes.CastRemote, remotes.DemonMarkOnPayload)
+			local afterOn = os.clock()
+
+			if state.TransitionGen ~= myGen or state.CombatPhase == "HOPPING" then
+				return state.CombatPhase, "ACTIVATE_ABORTED"
+			end
+
+			state.InFlightUntil = 0
+
+			local liveSnap = GetCharacterSnapshotFromModel(char)
+			if not liveSnap.Alive then
+				ForceResetToIdle(state, liveSnap.Root, "DIED_DURING_DM_ON")
+				return state.CombatPhase, state.LastError
+			end
+
+			if okOn and IsServerSuccess(resOn, cfg.AllowNilServerResponse) then
+				state.CombatPhase = "DEMON_MARK"
+				state.PhaseChangedAt = afterOn
+				state.DmExpireSeenSince = 0
+				state.AxeEquippedConfirmed = false
+				return state.CombatPhase, "DM_ACTIVATED"
+			end
+
+			state.NextDmAttemptAt = afterOn + cfg.DmRetryCooldownSec
+			if prevPhase == "AXE_WINDOW" and IsAxeEquipped(char, remotes.ExpectedAxeName) then
+				state.CombatPhase = "AXE_WINDOW"
+				state.AxeEquippedConfirmed = true
+			else
+				state.CombatPhase = "AXE_EQUIPPING"
+				state.AxeEquippedConfirmed = false
+			end
+			state.PhaseChangedAt = afterOn
+			return state.CombatPhase, "DM_REJECTED_FALLBACK"
+		end
+
+		if state.CombatPhase == "IDLE" or state.CombatPhase == "AXE_EQUIPPING" then
+			if IsAxeEquipped(char, remotes.ExpectedAxeName) then
+				state.AxeEquippedConfirmed = true
+				state.CombatPhase = "AXE_WINDOW"
+				state.PhaseChangedAt = now
+				return state.CombatPhase, "AXE_CONFIRMED_LOCAL"
+			end
+
+			if remotes.WeaponRemote ~= ""
+				and not state.EquipInFlight
+				and not state.DashInFlight
+				and (now - state.LastEquipAttemptAt) >= cfg.AxeEquipRetrySec
+				and now >= state.BusyCastUntil
+			then
+				local myGen = state.TransitionGen
+				state.CombatPhase = "AXE_EQUIPPING"
+				state.LastEquipAttemptAt = now
+				state.EquipInFlight = true
+				state.EquipInFlightUntil = now + cfg.DmInFlightTimeoutSec
+
+				local okEq, resEq = invokeSafe(transport, remotes.WeaponRemote, remotes.EquipAxePayload)
+				local afterEq = os.clock()
+
+				if state.TransitionGen ~= myGen or state.CombatPhase == "HOPPING" then
+					return state.CombatPhase, "EQUIP_ABORTED"
+				end
+
+				state.EquipInFlight = false
+				state.EquipInFlightUntil = 0
+
+				local liveSnap = GetCharacterSnapshotFromModel(char)
+				if not liveSnap.Alive then
+					ForceResetToIdle(state, liveSnap.Root, "DIED_DURING_EQUIP")
+					return state.CombatPhase, state.LastError
+				end
+
+				if (okEq and IsServerSuccess(resEq, cfg.AllowNilServerResponse))
+					or IsAxeEquipped(char, remotes.ExpectedAxeName)
+				then
+					state.AxeEquippedConfirmed = true
+					state.CombatPhase = "AXE_WINDOW"
+					state.PhaseChangedAt = afterEq
+					return state.CombatPhase, "AXE_EQUIPPED"
+				end
+			end
+			return state.CombatPhase, "WAITING_AXE_EQUIP"
+		end
+
+		if state.CombatPhase == "AXE_WINDOW" then
+			if not IsAxeEquipped(char, remotes.ExpectedAxeName) then
+				state.AxeEquippedConfirmed = false
+				state.CombatPhase = "AXE_EQUIPPING"
+				state.PhaseChangedAt = now
+				return state.CombatPhase, "AXE_LOST_REEQUIP"
+			end
+
+			if state.DashInFlight or now < state.DashingUntil or now < state.BusyCastUntil then
+				return state.CombatPhase, "AXE_PAUSED_BUSY"
+			end
+
+			if now >= state.NextAttackAt then
+				state.NextAttackAt = now + cfg.AxeAttackIntervalSec
+				onAttackReady()
+				return state.CombatPhase, "AXE_ATTACKED"
+			end
+		end
+
+		return state.CombatPhase, nil
+	end
+
+	local function FindEventButton(guiRoot: Instance, eventName: string): GuiButton?
+		local targetLower = string.lower(eventName)
+		for _, desc in ipairs(guiRoot:GetDescendants()) do
+			if desc:IsA("GuiButton") and desc.Active and IsGuiHierarchyVisible(desc) then
+				if desc:IsA("TextButton") and string.find(string.lower(desc.Text), targetLower, 1, true) then
+					return desc
+				end
+				for _, nested in ipairs(desc:GetDescendants()) do
+					if nested:IsA("TextLabel")
+						and nested.Visible
+						and string.find(string.lower(nested.Text), targetLower, 1, true)
+					then
+						return desc
+					end
+				end
+			end
+		end
+		return nil
+	end
+
+	local function RunAuthorizedDestinationSelection(
+		player: Player,
+		state: CoreState,
+		cfg: CoreConfig,
+		transport: TransportAdapter,
+		remotes: DestinationRemotes,
+		selectedServerId: string?,
+		placeIdForTeleport: number?
+	): (boolean, string)
+		if state.HopInFlight then
+			return false, "HOP_ALREADY_IN_PROGRESS"
+		end
+
+		state.HopInFlight = true
+		state.TransitionGen += 1
+		local prevCombatPhase = state.CombatPhase
+		state.CombatPhase = "HOPPING"
+		state.DestinationStep = "INTERACT_BEACON"
+
+		local function finish(ok: boolean, code: string, stepOnFail: DestinationStep?): (boolean, string)
+			state.HopInFlight = false
+			if not ok then
+				state.DestinationStep = stepOnFail or "FAILED"
+				state.CombatPhase = if prevCombatPhase == "HOPPING" then "IDLE" else prevCombatPhase
+			end
+			return ok, code
+		end
+
+		local okAttune, resAttune = invokeSafe(transport, remotes.BeaconRemote, remotes.AttuneEventPayload)
+		if not okAttune or not IsServerSuccess(resAttune, cfg.AllowNilServerResponse) then
+			return finish(false, "ATTUNE_FAILED", "FAILED")
+		end
+
+		state.DestinationStep = "LIST_DESTINATIONS"
+		local okList, resList = invokeSafe(transport, remotes.ServersRemote, remotes.ListEventServersPayload)
+		if not okList or resList == nil or resList == false then
+			return finish(false, "LIST_FAILED", "FAILED")
+		end
+		if type(resList) == "table" and (resList.Success == false or resList.Ok == false) then
+			return finish(false, "LIST_REJECTED", "FAILED")
+		end
+
+		if not selectedServerId or selectedServerId == "" then
+			state.HopInFlight = false
+			state.CombatPhase = if prevCombatPhase == "HOPPING" then "IDLE" else prevCombatPhase
+			return true, "LIST_RETRIEVED_ONLY"
+		end
+
+		if not remotes.JoinRemote and not placeIdForTeleport then
+			return finish(false, "MISSING_JOIN_MECHANISM", "FAILED")
+		end
+
+		state.DestinationStep = "JOIN_REQUESTED"
+
+		local tpDone = false
+		local tpOk = false
+		local tpReason = "TIMEOUT"
+
+		local connTeleport = player.OnTeleport:Connect(function(tpState: Enum.TeleportState)
+			state.TeleportState = tpState
+			if tpState == Enum.TeleportState.Started or tpState == Enum.TeleportState.InProgress then
+				state.DestinationStep = "TELEPORT_CONFIRMED"
+				tpOk = true
+				tpDone = true
+			elseif tpState == Enum.TeleportState.Failed then
+				state.DestinationStep = "FAILED"
+				tpOk = false
+				tpDone = true
+				tpReason = "TELEPORT_FAILED"
+			end
+		end)
+
+		local connFail = TeleportService.TeleportInitFailed:Connect(function(failedPlayer: Player, result: Enum.TeleportResult, msg: string)
+			if failedPlayer == player then
+				state.DestinationStep = "FAILED"
+				tpOk = false
+				tpDone = true
+				tpReason = result.Name .. ": " .. msg
+			end
+		end)
+
+		local function disconnectListeners()
+			connTeleport:Disconnect()
+			connFail:Disconnect()
+		end
+
+		if remotes.JoinRemote then
+			local okJoin, resJoin = invokeSafe(transport, remotes.JoinRemote, remotes.JoinServerPayloadBuilder(selectedServerId))
+			if not okJoin or not IsServerSuccess(resJoin, cfg.AllowNilServerResponse) then
+				disconnectListeners()
+				return finish(false, "SERVER_REJECTED_JOIN", "FAILED")
+			end
+		elseif placeIdForTeleport then
+			local okTp, errTp = pcall(function()
+				TeleportService:TeleportToPlaceInstance(placeIdForTeleport, selectedServerId, player)
+			end)
+			if not okTp then
+				disconnectListeners()
+				return finish(false, "TELEPORT_CALL_ERR: " .. tostring(errTp), "FAILED")
+			end
+		end
+
+		local deadline = os.clock() + cfg.TeleportConfirmTimeoutSec
+		while not tpDone and os.clock() < deadline and player.Parent ~= nil do
+			RunService.Heartbeat:Wait()
+		end
+
+		disconnectListeners()
+
+		if tpOk then
+			state.HopInFlight = false
+			return true, "TELEPORT_CONFIRMED"
+		end
+
+		if player.Parent == nil then
+			return finish(false, "PLAYER_LEFT_BEFORE_CONFIRM", "FAILED")
+		end
+
+		return finish(false, tpReason, "FAILED")
+	end
+
+	return {
+		IsGuiHierarchyVisible = IsGuiHierarchyVisible,
+		GetResourceRatios = GetResourceRatios,
+		DefaultConfig = DefaultConfig,
+		NewState = NewState,
+		IsServerSuccess = IsServerSuccess,
+		ClearYawConstraint = ClearYawConstraint,
+		CleanupCharacterPhysics = CleanupCharacterPhysics,
+		ForceResetToIdle = ForceResetToIdle,
+		GetCharacterSnapshotFromModel = GetCharacterSnapshotFromModel,
+		GetCharacterSnapshot = GetCharacterSnapshot,
+		IsManualMoveInputActive = IsManualMoveInputActive,
+		ApplyCombatFacing = ApplyCombatFacing,
+		StepMovement = StepMovement,
+		ExecutePhysicalDash = ExecutePhysicalDash,
+		TryCastKiHeal = TryCastKiHeal,
+		IsDemonMarkAttrActive = IsDemonMarkAttrActive,
+		IsAxeEquipped = IsAxeEquipped,
+		StepDemonMarkAxeFsm = StepDemonMarkAxeFsm,
+		FindEventButton = FindEventButton,
+		RunAuthorizedDestinationSelection = RunAuthorizedDestinationSelection,
+	}
+end)()
+
+-- =====================================================================
+-- [2] DIAGNOSTICS LOGGER
+-- =====================================================================
+
+local DiagnosticsLogger = (function()
+	local LEVEL_RANK: { [DiagLevel]: number } = {
+		OFF = 0,
+		ERROR = 1,
+		WARN = 2,
+		INFO = 3,
+		TRACE = 4,
+	}
+
+	local function new(config: DiagnosticsConfig?): DiagnosticsLoggerInstance
+		local cfg = config or {}
+		local currentLevel: DiagLevel = cfg.Level or "INFO"
+		local currentRank = LEVEL_RANK[currentLevel] or LEVEL_RANK.INFO
+		local echo = if cfg.EchoToOutput ~= nil then cfg.EchoToOutput else false
+		local maxHistory = math.max(10, cfg.MaxHistory or 120)
+		local categoryFilter = cfg.CategoryFilter
+		local history: { DiagEntry } = {}
+
+		local function emit(level: DiagLevel, category: string, message: string)
+			local rank = LEVEL_RANK[level]
+			if currentRank == 0 or rank > currentRank then
+				return
+			end
+			if categoryFilter and categoryFilter[category] ~= true then
+				return
+			end
+
+			local entry: DiagEntry = {
+				Timestamp = os.clock(),
+				Level = level,
+				Category = category,
+				Message = message,
+			}
+			table.insert(history, entry)
+			if #history > maxHistory then
+				table.remove(history, 1)
+			end
+
+			if echo then
+				local formatted = string.format("[CombatTravel][%s][%s] %s", level, category, message)
+				if level == "ERROR" or level == "WARN" then
+					warn(formatted)
+				else
+					print(formatted)
+				end
+			end
+		end
+
+		local self: DiagnosticsLoggerInstance
+		self = {
+			SetLevel = function(_, level: DiagLevel)
+				currentLevel = level
+				currentRank = LEVEL_RANK[level] or LEVEL_RANK.OFF
+			end,
+			GetLevel = function(_): DiagLevel
+				return currentLevel
+			end,
+			SetEcho = function(_, enabled: boolean)
+				echo = enabled
+			end,
+			Error = function(_, category: string, message: string)
+				emit("ERROR", category, message)
+			end,
+			Warn = function(_, category: string, message: string)
+				emit("WARN", category, message)
+			end,
+			Info = function(_, category: string, message: string)
+				emit("INFO", category, message)
+			end,
+			Trace = function(_, category: string, message: string)
+				emit("TRACE", category, message)
+			end,
+			GetHistory = function(_): { DiagEntry }
+				local copy: { DiagEntry } = table.create(#history)
+				for i, item in ipairs(history) do
+					copy[i] = item
+				end
+				return copy
+			end,
+			ClearHistory = function(_)
+				table.clear(history)
+			end,
+			FormatSummary = function(_, maxLines: number?): string
+				local count = math.min(#history, maxLines or 20)
+				if count == 0 then
+					return "[Diag] Nessun evento registrato (Level=" .. currentLevel .. ")"
+				end
+				local lines: { string } = {}
+				local startIdx = #history - count + 1
+				for i = startIdx, #history do
+					local e = history[i]
+					table.insert(lines, string.format("[%.2f][%s][%s] %s", e.Timestamp, e.Level, e.Category, e.Message))
+				end
+				return table.concat(lines, "\n")
+			end,
+		}
+
+		return self
+	end
+
+	return {
+		new = new,
+	}
+end)()
+
+-- =====================================================================
+-- [3] CHARACTER STATE STORE (UNICA FONTE DI VERITA')
+-- =====================================================================
+
+local CharacterStateStore = (function()
+	local function new(player: Player?, logger: DiagnosticsLoggerInstance): CharacterStateStoreInstance
+		local coreState = Core.NewState()
+		local currentCharacter: Model? = nil
+		local snapshot: CharacterSnapshot = Core.GetCharacterSnapshotFromModel(nil)
+		local uiSignals: UiSignals = {
+			HudVisible = false,
+			RingReadyYellow = false,
+			RingDrained = false,
+			KiHealCooldownActive = false,
+			KiHealCooldownLeftSec = 0,
+		}
+		local conns: { [string]: RBXScriptConnection } = {}
+		local destroyed = false
+
+		local function disconnectKey(key: string)
+			local existing = conns[key]
+			if existing then
+				existing:Disconnect()
+				conns[key] = nil
+			end
+		end
+
+		local function bindConn(key: string, conn: RBXScriptConnection)
+			disconnectKey(key)
+			if destroyed then
+				conn:Disconnect()
+				return
+			end
+			conns[key] = conn
+		end
+
+		local function disconnectCharacterBindings()
+			disconnectKey("HumanoidDied")
+			disconnectKey("CharChildAdded")
+		end
+
+		local function attachHumanoidDeath(char: Model)
+			local hum = char:FindFirstChildOfClass("Humanoid")
+			if hum then
+				bindConn("HumanoidDied", hum.Died:Connect(function()
+					if currentCharacter == char then
+						logger:Info("STATE_STORE", "Humanoid.Died rilevato -> reset stato")
+						local snapNow = Core.GetCharacterSnapshotFromModel(char)
+						Core.CleanupCharacterPhysics(char, snapNow.Root, hum)
+						Core.ForceResetToIdle(coreState, snapNow.Root, "HUMANOID_DIED")
+						snapshot = Core.GetCharacterSnapshotFromModel(char)
+					end
+				end))
+				disconnectKey("CharChildAdded")
+				return
+			end
+
+			bindConn("CharChildAdded", char.ChildAdded:Connect(function(child: Instance)
+				if currentCharacter == char and child:IsA("Humanoid") then
+					attachHumanoidDeath(char)
+					snapshot = Core.GetCharacterSnapshotFromModel(char)
+				end
+			end))
+		end
+
+		local function bindCharacterModelInternal(char: Model?)
+			if destroyed then
+				return
+			end
+			disconnectCharacterBindings()
+
+			if currentCharacter and currentCharacter ~= char then
+				local prevSnap = Core.GetCharacterSnapshotFromModel(currentCharacter)
+				Core.CleanupCharacterPhysics(currentCharacter, prevSnap.Root, prevSnap.Humanoid)
+				Core.ForceResetToIdle(coreState, prevSnap.Root, "CHARACTER_SWITCH")
+			end
+
+			currentCharacter = char
+			if char then
+				attachHumanoidDeath(char)
+				snapshot = Core.GetCharacterSnapshotFromModel(char)
+				logger:Info("STATE_STORE", "Character associato: " .. char.Name)
+			else
+				snapshot = Core.GetCharacterSnapshotFromModel(nil)
+				Core.ForceResetToIdle(coreState, nil, "CHARACTER_CLEARED")
+			end
+		end
+
+		local self: CharacterStateStoreInstance
+		self = {
+			Bind = function(_)
+				if destroyed then
+					return
+				end
+				if player then
+					bindConn("PlayerCharAdded", player.CharacterAdded:Connect(function(newChar: Model)
+						bindCharacterModelInternal(newChar)
+					end))
+					bindConn("PlayerCharRemoving", player.CharacterRemoving:Connect(function(oldChar: Model)
+						if currentCharacter == oldChar then
+							local oldSnap = Core.GetCharacterSnapshotFromModel(oldChar)
+							Core.CleanupCharacterPhysics(oldChar, oldSnap.Root, oldSnap.Humanoid)
+							Core.ForceResetToIdle(coreState, oldSnap.Root, "CHARACTER_REMOVING")
+							disconnectCharacterBindings()
+							currentCharacter = nil
+							snapshot = Core.GetCharacterSnapshotFromModel(nil)
+						end
+					end))
+					if player.Character then
+						bindCharacterModelInternal(player.Character)
+					end
+				end
+			end,
+
+			BindCharacterModel = function(_, char: Model?)
+				bindCharacterModelInternal(char)
+			end,
+
+			RefreshSnapshot = function(_): CharacterSnapshot
+				local targetChar = if player then player.Character else currentCharacter
+				if targetChar ~= currentCharacter then
+					bindCharacterModelInternal(targetChar)
+				else
+					snapshot = Core.GetCharacterSnapshotFromModel(targetChar)
+				end
+				return snapshot
+			end,
+
+			GetCoreState = function(_): CoreState
+				return coreState
+			end,
+
+			GetSnapshot = function(_): CharacterSnapshot
+				return snapshot
+			end,
+
+			GetResourceRatios = function(_): (number?, number?)
+				return Core.GetResourceRatios(currentCharacter)
+			end,
+
+			GetUiSignals = function(_): UiSignals
+				return uiSignals
+			end,
+
+			SetUiSignals = function(_, signals: UiSignals)
+				uiSignals = signals
+			end,
+
+			GetConnectionCount = function(_): number
+				local count = 0
+				for _ in pairs(conns) do
+					count += 1
+				end
+				return count
+			end,
+
+			ResetToIdle = function(_, reason: string)
+				Core.CleanupCharacterPhysics(currentCharacter, snapshot.Root, snapshot.Humanoid)
+				Core.ForceResetToIdle(coreState, snapshot.Root, reason)
+			end,
+
+			Destroy = function(_)
+				if destroyed then
+					return
+				end
+				destroyed = true
+				for k in pairs(conns) do
+					disconnectKey(k)
+				end
+				Core.CleanupCharacterPhysics(currentCharacter, snapshot.Root, snapshot.Humanoid)
+				Core.ForceResetToIdle(coreState, snapshot.Root, "STORE_DESTROYED")
+				currentCharacter = nil
+				snapshot = Core.GetCharacterSnapshotFromModel(nil)
+				logger:Info("STATE_STORE", "Distrutto e connessioni rilasciate")
+			end,
+		}
+
+		return self
+	end
+
+	return {
+		new = new,
+	}
+end)()
+
+-- =====================================================================
+-- [4] REMOTE TRANSPORT ADAPTER (TIMEOUT + PCALL, NESSUN CONTRATTO INVENTATO)
+-- =====================================================================
+
+local RemoteTransportAdapter = (function()
+	local function new(config: TransportConfig?, logger: DiagnosticsLoggerInstance): RemoteTransportAdapterInstance
+		local cfg = config or {}
+		local remoteRoot: Instance = cfg.RemoteRoot or ReplicatedStorage
+		local timeoutSec = math.max(0.05, cfg.TimeoutSec or 1.25)
+		local mockInvoker = cfg.MockInvoker
+		local destroyed = false
+
+		local function resolveRemote(remoteName: string): RemoteFunction?
+			if remoteName == "" then
+				return nil
+			end
+			local direct = remoteRoot:FindFirstChild(remoteName)
+			if direct and direct:IsA("RemoteFunction") then
+				return direct
+			end
+			local deep = remoteRoot:FindFirstChild(remoteName, true)
+			if deep and deep:IsA("RemoteFunction") then
+				return deep
+			end
+			return nil
+		end
+
+		local self: RemoteTransportAdapterInstance
+		self = {
+			InvokeAction = function(_, remoteName: string, payload: any): (boolean, any)
+				if destroyed then
+					return false, { Error = "TRANSPORT_DESTROYED", Remote = remoteName }
+				end
+
+				local finished = false
+				local callOk = false
+				local result: any = nil
+
+				if mockInvoker then
+					local invoker = mockInvoker
+					task.spawn(function()
+						local netOk = false
+						local netRes: any = nil
+						local pcallOk = pcall(function()
+							netOk, netRes = invoker(remoteName, payload)
+						end)
+						if finished then
+							return
+						end
+						if not pcallOk then
+							callOk = false
+							result = "MOCK_ERROR"
+						else
+							callOk = (netOk == true)
+							result = netRes
+						end
+						finished = true
+					end)
+				else
+					local rf = resolveRemote(remoteName)
+					if not rf then
+						logger:Warn("TRANSPORT", "RemoteFunction non trovata: " .. remoteName)
+						return false, { Error = "REMOTE_NOT_FOUND", Remote = remoteName }
+					end
+
+					task.spawn(function()
+						local ok, res = pcall(function()
+							return rf:InvokeServer(payload)
+						end)
+						if finished then
+							return
+						end
+						callOk = ok
+						result = res
+						finished = true
+					end)
+				end
+
+				local deadline = os.clock() + timeoutSec
+				while not finished and not destroyed and os.clock() < deadline do
+					RunService.Heartbeat:Wait()
+				end
+
+				if destroyed then
+					finished = true
+					return false, { Error = "TRANSPORT_DESTROYED", Remote = remoteName }
+				end
+
+				if not finished then
+					finished = true
+					logger:Warn("TRANSPORT", string.format("Timeout RPC (%.2fs) su %s", timeoutSec, remoteName))
+					return false, { Error = "RPC_TIMEOUT", Remote = remoteName }
+				end
+
+				if not callOk then
+					logger:Error("TRANSPORT", string.format("Errore RPC su %s: %s", remoteName, tostring(result)))
+					return false, { Error = "RPC_ERROR", Remote = remoteName, Detail = result }
+				end
+
+				logger:Trace("TRANSPORT", "RPC completata: " .. remoteName)
+				return true, result
+			end,
+
+			HasRemote = function(_, remoteName: string): boolean
+				if mockInvoker then
+					return remoteName ~= ""
+				end
+				return resolveRemote(remoteName) ~= nil
+			end,
+
+			SetTimeout = function(_, newTimeoutSec: number)
+				timeoutSec = math.max(0.05, newTimeoutSec)
+			end,
+
+			Destroy = function(_)
+				destroyed = true
+				logger:Info("TRANSPORT", "Adapter arrestato")
+			end,
+		}
+
+		return self
+	end
+
+	return {
+		new = new,
+	}
+end)()
+
+-- =====================================================================
+-- [5] UI SIGNAL READER
+-- =====================================================================
+
+local UiSignalReader = (function()
+	local function isYellowColor(col: Color3): boolean
+		local h, s, v = col:ToHSV()
+		return (h >= 0.08 and h <= 0.18) and (s >= 0.45) and (v >= 0.60)
+	end
+
+	local function trimString(s: string): string
+		return (string.match(s, "^%s*(.-)%s*$")) or ""
+	end
+
+	local function checkGradientYellowAndFull(grad: UIGradient): (boolean, number)
+		local hasYellow = false
+		for _, kp in ipairs(grad.Color.Keypoints) do
+			if isYellowColor(kp.Value) then
+				hasYellow = true
+				break
+			end
+		end
+		if not hasYellow then
+			return false, 0
+		end
+
+		local minVis = 1.0
+		local opaqueCount = 0
+		local kps = grad.Transparency.Keypoints
+		for _, kp in ipairs(kps) do
+			local vis = 1 - kp.Value
+			if vis < minVis then
+				minVis = vis
+			end
+			if vis >= 0.5 then
+				opaqueCount += 1
+			end
+		end
+
+		if minVis >= 0.45 then
+			return true, 1.0
+		end
+		return true, opaqueCount / math.max(1, #kps)
+	end
+
+	local function findChildPath(root: Instance?, pathParts: { string }): Instance?
+		local cur: Instance? = root
+		for _, partName in ipairs(pathParts) do
+			if not cur then
+				return nil
+			end
+			cur = cur:FindFirstChild(partName)
+		end
+		return cur
+	end
+
+	local function new(player: Player?, config: UiReaderConfig?, logger: DiagnosticsLoggerInstance): UiSignalReaderInstance
+		local cfg = config or {}
+		local skillBarPath = cfg.SkillBarPath or { "SkillBar", "Row" }
+		local dmSlotName = cfg.DemonMarkSlotName or "DemonMark"
+		local khSlotName = cfg.KiHealSlotName or "KiHeal"
+		local discoverInterval = math.max(0.25, cfg.DiscoverIntervalSec or 2.0)
+		local yellowConfirmSec = math.max(0, cfg.YellowConfirmSec or 0.18)
+		local ignoredHotkeys = cfg.IgnoredHotkeyTexts or { ["1"] = true, ["2"] = true, ["3"] = true, ["4"] = true, ["5"] = true }
+
+		local guiRootOverride: Instance? = nil
+		local dmButton: GuiObject? = nil
+		local dmTargets: { Instance } = {}
+		local khSlot: GuiObject? = nil
+		local lastDiscoverAt = -math.huge
+		local yellowSince = 0
+		local destroyed = false
+
+		local function getGuiRoot(): Instance?
+			if guiRootOverride and guiRootOverride.Parent ~= nil then
+				return guiRootOverride
+			end
+			if guiRootOverride and guiRootOverride:IsA("ScreenGui") then
+				return guiRootOverride
+			end
+			if player then
+				return player:FindFirstChildOfClass("PlayerGui")
+			end
+			return nil
+		end
+
+		local function cacheDmTargets(btn: GuiObject)
+			dmButton = btn
+			table.clear(dmTargets)
+			table.insert(dmTargets, btn)
+			for _, desc in ipairs(btn:GetDescendants()) do
+				if desc:IsA("UIStroke") or desc:IsA("UIGradient") or desc:IsA("ImageLabel") or desc:IsA("Frame") then
+					table.insert(dmTargets, desc)
+				end
+			end
+		end
+
+		local function discoverInternal()
+			local root = getGuiRoot()
+			if not root then
+				return
+			end
+
+			if not (dmButton and dmButton.Parent) or not (khSlot and khSlot.Parent) then
+				local row = findChildPath(root, skillBarPath)
+				if row then
+					if not (dmButton and dmButton.Parent) then
+						local dm = row:FindFirstChild(dmSlotName)
+						if dm and dm:IsA("GuiObject") then
+							cacheDmTargets(dm)
+							logger:Trace("UI_READER", "Slot DemonMark trovato: " .. dm:GetFullName())
+						end
+					end
+					if not (khSlot and khSlot.Parent) then
+						local kh = row:FindFirstChild(khSlotName)
+						if kh and kh:IsA("GuiObject") then
+							khSlot = kh
+							logger:Trace("UI_READER", "Slot KiHeal trovato: " .. kh:GetFullName())
+						end
+					end
+				end
+			end
+		end
+
+		local function inspectDemonMark(now: number): (boolean, boolean, boolean)
+			local btn = dmButton
+			if not btn or not btn.Parent or not Core.IsGuiHierarchyVisible(btn) then
+				yellowSince = 0
+				return false, false, false
+			end
+
+			local yellowHits = 0
+			local fillRatio = 1.0
+			local hasActiveCdText = false
+			local hasPartialProgress = false
+
+			for _, obj in ipairs(dmTargets) do
+				if obj.Parent then
+					if obj:IsA("UIStroke") and obj.Enabled and obj.Transparency < 0.45 then
+						if isYellowColor(obj.Color) then
+							yellowHits += 1
+						end
+					elseif obj:IsA("UIGradient") and obj.Enabled then
+						local okY, ratio = checkGradientYellowAndFull(obj)
+						if okY then
+							yellowHits += 1
+							fillRatio = math.min(fillRatio, ratio)
+							if ratio < 0.92 then
+								hasPartialProgress = true
+							end
+						end
+					elseif obj:IsA("ImageLabel") and obj.Visible and obj.ImageTransparency < 0.45 then
+						if isYellowColor(obj.ImageColor3) then
+							yellowHits += 1
+						end
+						local nl = string.lower(obj.Name)
+						if string.find(nl, "fill", 1, true) or string.find(nl, "progress", 1, true) or string.find(nl, "charge", 1, true) then
+							if obj.Size.Y.Scale > 0.02 and obj.Size.Y.Scale < 0.94 then
+								hasPartialProgress = true
+								fillRatio = math.min(fillRatio, obj.Size.Y.Scale)
+							elseif obj.Size.X.Scale > 0.02 and obj.Size.X.Scale < 0.94 then
+								hasPartialProgress = true
+								fillRatio = math.min(fillRatio, obj.Size.X.Scale)
+							end
+						end
+					elseif obj:IsA("Frame") and obj.Visible and obj.BackgroundTransparency < 0.45 then
+						if isYellowColor(obj.BackgroundColor3) then
+							yellowHits += 1
+						end
+						local nl = string.lower(obj.Name)
+						if string.find(nl, "cooldown", 1, true) or string.find(nl, "overlay", 1, true) then
+							if btn.AbsoluteSize.Y > 8 then
+								local rY = obj.AbsoluteSize.Y / btn.AbsoluteSize.Y
+								if rY > 0.04 and rY < 0.97 then
+									hasPartialProgress = true
+								end
+							end
+						end
+					end
+				end
+			end
+
+			for _, child in ipairs(btn:GetChildren()) do
+				if child:IsA("TextLabel") and child.Visible and child.TextTransparency < 0.8 then
+					local raw = trimString(child.Text)
+					local n = tonumber(string.match(raw, "^(%d+%.?%d*)s?$"))
+					if n and n > 0 and n < 120 and not ignoredHotkeys[raw] then
+						hasActiveCdText = true
+						break
+					end
+				end
+			end
+
+			local isFullYellow = (yellowHits >= 1) and (fillRatio >= 0.94) and (not hasPartialProgress) and (not hasActiveCdText)
+			local drained = (not isFullYellow) and (hasPartialProgress or hasActiveCdText or yellowHits == 0)
+
+			local confirmed = false
+			if isFullYellow then
+				if yellowSince == 0 then
+					yellowSince = now
+				end
+				if (now - yellowSince) >= yellowConfirmSec then
+					confirmed = true
+				end
+			else
+				yellowSince = 0
+			end
+
+			return true, confirmed, drained
+		end
+
+		local function readKiHealCooldown(): (boolean, number)
+			local slot = khSlot
+			if not slot or not slot.Parent or not Core.IsGuiHierarchyVisible(slot) then
+				return false, 0
+			end
+
+			local foundCd = false
+			local maxSec = 0
+
+			for _, d in ipairs(slot:GetDescendants()) do
+				if d:IsA("TextLabel") and d.Visible and d.TextTransparency < 0.85 then
+					local raw = trimString(d.Text)
+					local n = tonumber(string.match(raw, "^(%d+%.?%d*)s?$"))
+					if n and n > 0 and n < 120 then
+						local nl = string.lower(d.Name)
+						local hasSecSuffix = string.sub(raw, -1) == "s"
+						local hasDecimal = string.find(raw, ".", 1, true) ~= nil
+						local isCdNamed = string.find(nl, "cd", 1, true) ~= nil or string.find(nl, "cool", 1, true) ~= nil
+						local col = d.TextColor3
+						local isReddish = (col.R > 0.55 and col.G < 0.50 and col.B < 0.50)
+
+						if isCdNamed or isReddish or hasSecSuffix or hasDecimal or not ignoredHotkeys[raw] then
+							foundCd = true
+							maxSec = math.max(maxSec, n)
+						end
+					end
+				elseif (d:IsA("Frame") or d:IsA("ImageLabel")) and d ~= slot and d.Visible and slot.AbsoluteSize.Y > 8 then
+					local nl = string.lower(d.Name)
+					if string.find(nl, "cooldown", 1, true) or string.find(nl, "cd", 1, true) or string.find(nl, "overlay", 1, true) then
+						local rY = d.AbsoluteSize.Y / slot.AbsoluteSize.Y
+						local tr = if d:IsA("ImageLabel") then d.ImageTransparency else d.BackgroundTransparency
+						if tr < 0.85 and rY > 0.03 and rY < 0.97 then
+							foundCd = true
+						end
+					end
+				end
+			end
+
+			return foundCd, maxSec
+		end
+
+		local self: UiSignalReaderInstance
+		self = {
+			SetGuiRootOverride = function(_, root: Instance?)
+				guiRootOverride = root
+				dmButton = nil
+				table.clear(dmTargets)
+				khSlot = nil
+				lastDiscoverAt = -math.huge
+				yellowSince = 0
+			end,
+
+			Discover = function(_)
+				if destroyed then
+					return
+				end
+				discoverInternal()
+			end,
+
+			Tick = function(_, now: number): UiSignals
+				if destroyed then
+					return {
+						HudVisible = false,
+						RingReadyYellow = false,
+						RingDrained = false,
+						KiHealCooldownActive = false,
+						KiHealCooldownLeftSec = 0,
+					}
+				end
+
+				if (now - lastDiscoverAt) >= discoverInterval then
+					lastDiscoverAt = now
+					discoverInternal()
+				end
+
+				local hudVis, dmReady, dmDrained = inspectDemonMark(now)
+				local khCd, khSec = readKiHealCooldown()
+
+				return {
+					HudVisible = hudVis,
+					RingReadyYellow = dmReady,
+					RingDrained = dmDrained,
+					KiHealCooldownActive = khCd,
+					KiHealCooldownLeftSec = khSec,
+				}
+			end,
+
+			FindEventButton = function(_, eventName: string): GuiButton?
+				local root = getGuiRoot()
+				if not root then
+					return nil
+				end
+				return Core.FindEventButton(root, eventName)
+			end,
+
+			Destroy = function(_)
+				destroyed = true
+				guiRootOverride = nil
+				dmButton = nil
+				table.clear(dmTargets)
+				khSlot = nil
+				logger:Info("UI_READER", "Risorse UI rilasciate")
+			end,
+		}
+
+		return self
+	end
+
+	return {
+		new = new,
+	}
+end)()
+
+-- =====================================================================
+-- [6] COMBAT TRAVEL CONTROLLER (ORCHESTRATORE SINGLETON)
+-- =====================================================================
+
+local CombatTravelController = (function()
+	local activeByKey: { [any]: CombatTravelControllerInstance } = {}
+	local DEFAULT_KEY = newproxy(false)
+
+	local function GetActiveForPlayer(player: Player?): CombatTravelControllerInstance?
+		local key = player or DEFAULT_KEY
+		return activeByKey[key]
+	end
+
+	local function CreateAndStart(player: Player?, config: ControllerConfig?): CombatTravelControllerInstance
+		local registryKey: any = player or DEFAULT_KEY
+		local existing = activeByKey[registryKey]
+		if existing and not existing:IsDestroyed() then
+			existing:Destroy()
+		end
+
+		local cfg = config or {}
+		local coreCfg: CoreConfig = cfg.CoreConfig or Core.DefaultConfig()
+		local contract: RemoteContractConfig = cfg.RemoteContract or {
+			CastSkillRemote = "",
+			WeaponRequestRemote = "",
+			DodgeRemote = "",
+			KiHealPayload = nil,
+			DemonMarkOnPayload = nil,
+			DemonMarkOffPayload = nil,
+			EquipAxePayload = nil,
+			DashPayloadBuilder = nil,
+			ExpectedAxeName = nil,
+			Destination = nil,
+		}
+
+		local bootOrder: { string } = {}
+		local destroyed = false
+		local heartbeatConn: RBXScriptConnection? = nil
+
+		local movementEnabled = cfg.MovementEnabled == true
+		local autoKiHealEnabled = cfg.AutoKiHealEnabled == true
+		local combatFsmEnabled = cfg.CombatFsmEnabled == true
+		local desiredMoveXZ = Vector3.zero
+		local lookTargetPos: Vector3? = nil
+		local missingContractWarned = false
+
+		-- STEP 1: DiagnosticsLogger
+		local logger = DiagnosticsLogger.new(cfg.Diagnostics)
+		table.insert(bootOrder, "DIAGNOSTICS")
+
+		-- STEP 2: CharacterStateStore
+		local store = CharacterStateStore.new(player, logger)
+		table.insert(bootOrder, "STATE_STORE")
+
+		-- STEP 3: RemoteTransportAdapter
+		local transportCfg = cfg.Transport or {}
+		if transportCfg.TimeoutSec == nil then
+			transportCfg = {
+				RemoteRoot = transportCfg.RemoteRoot,
+				TimeoutSec = math.max(0.1, coreCfg.DmInFlightTimeoutSec - 0.25),
+				MockInvoker = transportCfg.MockInvoker,
+			}
+		end
+		local transport = RemoteTransportAdapter.new(transportCfg, logger)
+		table.insert(bootOrder, "REMOTE_TRANSPORT")
+
+		-- STEP 4: UiSignalReader
+		local uiReader = UiSignalReader.new(player, cfg.UiReader, logger)
+		table.insert(bootOrder, "UI_READER")
+
+		-- STEP 5: Bind Character Lifecycle
+		store:Bind()
+		table.insert(bootOrder, "CHARACTER_BIND")
+
+		local attackCallback = cfg.OnAttackReady or function()
+			logger:Trace("AXE", "Finestra attacco pronta")
+		end
+
+		local function stepInternal()
+			if destroyed then
+				return
+			end
+
+			local now = os.clock()
+			local snap = store:RefreshSnapshot()
+			local uiSignals = uiReader:Tick(now)
+			store:SetUiSignals(uiSignals)
+
+			local state = store:GetCoreState()
+
+			if movementEnabled then
+				local manualActive = Core.IsManualMoveInputActive()
+				Core.StepMovement(snap, desiredMoveXZ, manualActive)
+				Core.ApplyCombatFacing(snap, lookTargetPos, coreCfg)
+			end
+
+			if state.CombatPhase == "HOPPING" then
+				return
+			end
+
+			if autoKiHealEnabled then
+				if contract.CastSkillRemote ~= "" then
+					local okHeal, reasonHeal = Core.TryCastKiHeal(
+						snap,
+						state,
+						coreCfg,
+						transport,
+						contract.CastSkillRemote,
+						contract.KiHealPayload,
+						uiSignals.KiHealCooldownActive,
+						uiSignals.KiHealCooldownLeftSec
+					)
+					if okHeal then
+						logger:Info("KI_HEAL", "KiHeal confermato dal server")
+					elseif reasonHeal ~= "HP_ABOVE_THRESHOLD" and reasonHeal ~= "LOCAL_COOLDOWN" and reasonHeal ~= "UI_COOLDOWN" then
+						logger:Trace("KI_HEAL", reasonHeal)
+					end
+				elseif not missingContractWarned then
+					missingContractWarned = true
+					logger:Warn("CONTROLLER", "Contratto RemoteFunction non configurato: KiHeal/FSM remoti inattivi")
+				end
+			end
+
+			if combatFsmEnabled then
+				if contract.CastSkillRemote ~= "" or contract.WeaponRequestRemote ~= "" then
+					local phase, detail = Core.StepDemonMarkAxeFsm(snap, state, coreCfg, transport, {
+						CastRemote = contract.CastSkillRemote,
+						DemonMarkOnPayload = contract.DemonMarkOnPayload,
+						DemonMarkOffPayload = contract.DemonMarkOffPayload,
+						WeaponRemote = contract.WeaponRequestRemote,
+						EquipAxePayload = contract.EquipAxePayload,
+						ExpectedAxeName = contract.ExpectedAxeName,
+						RingReadyYellow = uiSignals.RingReadyYellow,
+						RingDrained = uiSignals.RingDrained,
+						HudVisible = uiSignals.HudVisible,
+					}, attackCallback)
+					if detail and detail ~= "WAITING_AXE_EQUIP" and detail ~= "AXE_ATTACKED" then
+						logger:Trace("FSM", string.format("Phase=%s (%s)", phase, detail))
+					end
+				elseif not missingContractWarned then
+					missingContractWarned = true
+					logger:Warn("CONTROLLER", "Contratto RemoteFunction non configurato: KiHeal/FSM remoti inattivi")
+				end
+			end
+		end
+
+		-- STEP 6: Single Heartbeat Loop
+		if cfg.BindHeartbeat ~= false then
+			heartbeatConn = RunService.Heartbeat:Connect(function()
+				local ok, err = pcall(stepInternal)
+				if not ok then
+					logger:Error("HEARTBEAT", tostring(err))
+				end
+			end)
+			table.insert(bootOrder, "LOOP_BIND")
+		end
+
+		logger:Info("BOOT", "Avviato in ordine: " .. table.concat(bootOrder, " -> "))
+
+		local self: CombatTravelControllerInstance
+		self = {
+			GetBootOrder = function(_): { string }
+				local copy: { string } = table.create(#bootOrder)
+				for i, v in ipairs(bootOrder) do
+					copy[i] = v
+				end
+				return copy
+			end,
+
+			GetStore = function(_): CharacterStateStoreInstance
+				return store
+			end,
+
+			GetLogger = function(_): DiagnosticsLoggerInstance
+				return logger
+			end,
+
+			GetUiReader = function(_): UiSignalReaderInstance
+				return uiReader
+			end,
+
+			GetTransport = function(_): RemoteTransportAdapterInstance
+				return transport
+			end,
+
+			SetMovementEnabled = function(_, enabled: boolean)
+				if destroyed then
+					return
+				end
+				movementEnabled = enabled
+				if not enabled then
+					desiredMoveXZ = Vector3.zero
+					lookTargetPos = nil
+					local snap = store:RefreshSnapshot()
+					Core.CleanupCharacterPhysics(snap.Character, snap.Root, snap.Humanoid)
+				end
+			end,
+
+			SetMovementTarget = function(_, dirXZ: Vector3?, newLookPos: Vector3?)
+				desiredMoveXZ = dirXZ or Vector3.zero
+				lookTargetPos = newLookPos
+			end,
+
+			SetAutoKiHealEnabled = function(_, enabled: boolean)
+				autoKiHealEnabled = enabled
+			end,
+
+			SetCombatFsmEnabled = function(_, enabled: boolean)
+				combatFsmEnabled = enabled
+			end,
+
+			TriggerDash = function(_, dirXZ: Vector3): (boolean, string?)
+				if destroyed then
+					return false, "CONTROLLER_DESTROYED"
+				end
+				local snap = store:RefreshSnapshot()
+				local state = store:GetCoreState()
+				local payload = if contract.DashPayloadBuilder then contract.DashPayloadBuilder(dirXZ) else nil
+				local remoteName: string? = if contract.DodgeRemote ~= "" then contract.DodgeRemote else nil
+				local ok, reason = Core.ExecutePhysicalDash(snap, state, coreCfg, dirXZ, transport, remoteName, payload)
+				if not ok and reason then
+					logger:Trace("DASH", reason)
+				end
+				return ok, reason
+			end,
+
+			RequestDestinationHop = function(_, selectedServerId: string?, placeIdForTeleport: number?): (boolean, string)
+				if destroyed then
+					return false, "CONTROLLER_DESTROYED"
+				end
+				if not player then
+					return false, "MISSING_PLAYER"
+				end
+				if not contract.Destination then
+					return false, "MISSING_DESTINATION_CONTRACT"
+				end
+				local state = store:GetCoreState()
+				store:ResetToIdle("DESTINATION_HOP_START")
+				local ok, status = Core.RunAuthorizedDestinationSelection(
+					player,
+					state,
+					coreCfg,
+					transport,
+					contract.Destination,
+					selectedServerId,
+					placeIdForTeleport
+				)
+				logger:Info("HOP", string.format("Esito=%s (%s)", tostring(ok), status))
+				return ok, status
+			end,
+
+			StepOnce = function(_)
+				stepInternal()
+			end,
+
+			IsDestroyed = function(_): boolean
+				return destroyed
+			end,
+
+			Destroy = function(_)
+				if destroyed then
+					return
+				end
+				destroyed = true
+				if heartbeatConn then
+					heartbeatConn:Disconnect()
+					heartbeatConn = nil
+				end
+				if activeByKey[registryKey] == self then
+					activeByKey[registryKey] = nil
+				end
+				uiReader:Destroy()
+				transport:Destroy()
+				store:Destroy()
+				logger:Info("SHUTDOWN", "Controller arrestato e risorse liberate")
+			end,
+		}
+
+		activeByKey[registryKey] = self
+		return self
+	end
+
+	return {
+		GetActiveForPlayer = GetActiveForPlayer,
+		CreateAndStart = CreateAndStart,
+	}
+end)()
+
+-- =====================================================================
+-- [7] INTEGRATION SUITE (TEST UNITARI & INTEGRAZIONE INTEGRATI)
+-- =====================================================================
+
+local IntegrationSuite = (function()
+	local function assertEq(actual: any, expected: any, msg: string)
+		if actual ~= expected then
+			error(string.format("%s | Atteso=%s, Ricevuto=%s", msg, tostring(expected), tostring(actual)), 2)
+		end
+	end
+
+	local function createMockModel(opts: {
+		walkSpeed: number?,
+		anchored: boolean?,
+		platformStand: boolean?,
+		sit: boolean?,
+		health: number?,
+		demonMark: boolean?,
+		weaponEquipped: boolean?,
+		toolName: string?,
+	}): Model
+		local model = Instance.new("Model")
+		local root = Instance.new("Part")
+		root.Name = "HumanoidRootPart"
+		root.Size = Vector3.new(2, 2, 1)
+		root.Anchored = opts.anchored == true
+		root.Parent = model
+
+		local hum = Instance.new("Humanoid")
+		hum.MaxHealth = 100
+		hum.Health = opts.health or 30
+		hum.WalkSpeed = opts.walkSpeed or 16
+		hum.PlatformStand = opts.platformStand == true
+		hum.Sit = opts.sit == true
+		hum.Parent = model
+
+		if opts.demonMark ~= nil then
+			model:SetAttribute("DemonMark", opts.demonMark)
+		end
+		if opts.weaponEquipped ~= nil then
+			model:SetAttribute("WeaponEquipped", opts.weaponEquipped)
+		end
+		if opts.toolName ~= nil then
+			local tool = Instance.new("Tool")
+			tool.Name = opts.toolName
+			tool.Parent = model
+		end
+
+		model.Parent = workspace
+		return model
+	end
+
+	local function createMockSkillGui(): (ScreenGui, Frame, Frame, TextLabel)
+		local sg = Instance.new("ScreenGui")
+		sg.Enabled = true
+
+		local skillBar = Instance.new("Frame")
+		skillBar.Name = "SkillBar"
+		skillBar.Visible = true
+		skillBar.Parent = sg
+
+		local row = Instance.new("Frame")
+		row.Name = "Row"
+		row.Visible = true
+		row.Parent = skillBar
+
+		local dm = Instance.new("Frame")
+		dm.Name = "DemonMark"
+		dm.Size = UDim2.fromOffset(60, 60)
+		dm.Visible = true
+		dm.BackgroundColor3 = Color3.fromHSV(0.13, 0.85, 0.95)
+		dm.BackgroundTransparency = 0
+		dm.Parent = row
+
+		local kh = Instance.new("Frame")
+		kh.Name = "KiHeal"
+		kh.Size = UDim2.fromOffset(60, 60)
+		kh.Visible = true
+		kh.Parent = row
+
+		local cdLabel = Instance.new("TextLabel")
+		cdLabel.Name = "Timer"
+		cdLabel.Text = ""
+		cdLabel.Visible = false
+		cdLabel.Parent = kh
+
+		return sg, dm, kh, cdLabel
+	end
+
+	local function RunAll(): { TestCaseResult }
+		local results: { TestCaseResult } = {}
+
+		local function runCase(name: string, fn: () -> string?)
+			local ok, res = pcall(fn)
+			if ok then
+				local status: "PASS" | "SKIP" = if res == "SKIP" then "SKIP" else "PASS"
+				table.insert(results, { Name = name, Status = status, Detail = res or "OK" })
+			else
+				table.insert(results, { Name = name, Status = "FAIL", Detail = tostring(res) })
+			end
+		end
+
+		-- T01: Ordine inizializzazione e singleton anti-duplicazione
+		runCase("T01_BootOrder_And_AntiDuplication", function()
+			local c1 = CombatTravelController.CreateAndStart(nil, {
+				Diagnostics = { Level = "OFF", EchoToOutput = false },
+				BindHeartbeat = false,
+			})
+			local order = c1:GetBootOrder()
+			assertEq(#order, 5, "Senza Heartbeat devono esserci 5 fasi di boot")
+			assertEq(order[1], "DIAGNOSTICS", "Fase 1")
+			assertEq(order[2], "STATE_STORE", "Fase 2")
+			assertEq(order[3], "REMOTE_TRANSPORT", "Fase 3")
+			assertEq(order[4], "UI_READER", "Fase 4")
+			assertEq(order[5], "CHARACTER_BIND", "Fase 5")
+
+			local c2 = CombatTravelController.CreateAndStart(nil, {
+				Diagnostics = { Level = "OFF", EchoToOutput = false },
+				BindHeartbeat = true,
+			})
+			assertEq(c1:IsDestroyed(), true, "Il controller precedente deve essere distrutto automaticamente")
+			assertEq(c2:IsDestroyed(), false, "Il nuovo controller deve essere attivo")
+			assertEq(#c2:GetBootOrder(), 6, "Con Heartbeat devono esserci 6 fasi di boot")
+			assertEq(c2:GetBootOrder()[6], "LOOP_BIND", "Fase 6")
+			c2:Destroy()
+			assertEq(c2:IsDestroyed(), true, "Destroy deve marcare il controller come distrutto")
+			return "OK"
+		end)
+
+		-- T02: Diagnostica configurabile e ring buffer
+		runCase("T02_Diagnostics_Levels_And_RingBuffer", function()
+			local log = DiagnosticsLogger.new({ Level = "OFF", EchoToOutput = false, MaxHistory = 10 })
+			log:Error("CAT", "E1")
+			assertEq(#log:GetHistory(), 0, "Con Level=OFF non deve registrare log")
+
+			log:SetLevel("WARN")
+			log:Trace("CAT", "T1")
+			log:Info("CAT", "I1")
+			log:Warn("CAT", "W1")
+			log:Error("CAT", "E2")
+			local hist = log:GetHistory()
+			assertEq(#hist, 2, "Con Level=WARN deve registrare solo WARN ed ERROR")
+			assertEq(hist[1].Level, "WARN", "Primo log WARN")
+			assertEq(hist[2].Level, "ERROR", "Secondo log ERROR")
+
+			log:SetLevel("TRACE")
+			for i = 1, 15 do
+				log:Trace("CAT", "Msg_" .. tostring(i))
+			end
+			assertEq(#log:GetHistory(), 10, "Ring buffer deve rispettare MaxHistory=10")
+			return "OK"
+		end)
+
+		-- T03: Single Source of Truth e nessuna connessione duplicata su cambio personaggio
+		runCase("T03_StateStore_SingleSource_NoConnLeak", function()
+			local log = DiagnosticsLogger.new({ Level = "OFF" })
+			local store = CharacterStateStore.new(nil, log)
+			store:Bind()
+
+			local m1 = createMockModel({ health = 100 })
+			local m2 = createMockModel({ health = 80 })
+
+			store:BindCharacterModel(m1)
+			assertEq(store:GetConnectionCount(), 1, "Un solo listener HumanoidDied su m1")
+
+			store:GetCoreState().CombatPhase = "AXE_WINDOW"
+			store:BindCharacterModel(m2)
+			assertEq(store:GetConnectionCount(), 1, "Nessun accumulo connessioni su cambio modello")
+			assertEq(store:GetCoreState().CombatPhase, "IDLE", "Cambio modello deve resettare fase a IDLE")
+
+			local hum2 = m2:FindFirstChildOfClass("Humanoid") :: Humanoid
+			hum2.Health = 0
+			task.wait(0.05)
+			assertEq(store:GetSnapshot().Alive, false, "Morte Humanoid deve aggiornare snapshot a Alive=false")
+
+			store:Destroy()
+			assertEq(store:GetConnectionCount(), 0, "Destroy deve disconnettere tutte le connessioni")
+			m1:Destroy()
+			m2:Destroy()
+			return "OK"
+		end)
+
+		-- T04: Timeout RPC reale, errore eccezione e remote mancante
+		runCase("T04_RemoteTransport_Timeout_And_Errors", function()
+			local log = DiagnosticsLogger.new({ Level = "WARN" })
+			local missingAdapter = RemoteTransportAdapter.new({ RemoteRoot = ReplicatedStorage, TimeoutSec = 0.1 }, log)
+			local okMissing, resMissing = missingAdapter:InvokeAction("NonExistentRemote_XYZ", {})
+			assertEq(okMissing, false, "Remote mancante deve fallire")
+			assertEq(resMissing.Error, "REMOTE_NOT_FOUND", "Codice errore REMOTE_NOT_FOUND")
+			missingAdapter:Destroy()
+
+			local throwAdapter = RemoteTransportAdapter.new({
+				TimeoutSec = 0.2,
+				MockInvoker = function(_, _)
+					error("boom")
+				end,
+			}, log)
+			local okThrow, resThrow = throwAdapter:InvokeAction("Any", {})
+			assertEq(okThrow, false, "Eccezione RPC deve fallire in sicurezza")
+			assertEq(resThrow.Error, "RPC_ERROR", "Codice errore RPC_ERROR")
+			throwAdapter:Destroy()
+
+			local hangAdapter = RemoteTransportAdapter.new({
+				TimeoutSec = 0.12,
+				MockInvoker = function(_, _)
+					task.wait(1.0)
+					return true, true
+				end,
+			}, log)
+			local t0 = os.clock()
+			local okHang, resHang = hangAdapter:InvokeAction("HangRemote", {})
+			local elapsed = os.clock() - t0
+			assertEq(okHang, false, "RPC bloccata deve andare in timeout")
+			assertEq(resHang.Error, "RPC_TIMEOUT", "Codice errore RPC_TIMEOUT")
+			assertEq(elapsed < 0.45, true, "Timeout deve rientrare rapidamente senza attendere 1.0s")
+			hangAdapter:Destroy()
+			return "OK"
+		end)
+
+		-- T05: Movement, Physical Dash, Facing & Cleanup
+		runCase("T05_Movement_Facing_And_PhysicalDash", function()
+			local cfg = Core.DefaultConfig()
+			local state = Core.NewState()
+
+			local mBlocked = createMockModel({ walkSpeed = 0 })
+			local mFree = createMockModel({ walkSpeed = 16 })
+			local sBlocked = Core.GetCharacterSnapshotFromModel(mBlocked)
+			local sFree = Core.GetCharacterSnapshotFromModel(mFree)
+
+			assertEq(sBlocked.CanMove, false, "WalkSpeed 0 deve bloccare")
+			local okDashBlocked, _ = Core.ExecutePhysicalDash(sBlocked, state, cfg, Vector3.new(1, 0, 0), nil, nil, nil)
+			assertEq(okDashBlocked, false, "Dash bloccato con WalkSpeed=0")
+
+			Core.ApplyCombatFacing(sFree, Vector3.new(30, 0, 0), cfg)
+			local align = sFree.Root and sFree.Root:FindFirstChild("CombatYawAlign")
+			assertEq(align ~= nil and align:IsA("AlignOrientation") and align.Enabled, true, "AlignOrientation attiva")
+
+			local okDash, errDash = Core.ExecutePhysicalDash(sFree, state, cfg, Vector3.new(0, 0, -1), nil, nil, nil)
+			assertEq(okDash, true, "Dash fisico riuscito: " .. tostring(errDash))
+			assertEq(sFree.Root and sFree.Root:FindFirstChild("CombatDashVelocity") ~= nil, true, "LinearVelocity attiva")
+
+			task.wait(cfg.DashDurationSec + 0.06)
+			assertEq(sFree.Root and sFree.Root:FindFirstChild("CombatDashVelocity") == nil, true, "LinearVelocity rimossa")
+
+			Core.CleanupCharacterPhysics(mFree, sFree.Root, sFree.Humanoid)
+			assertEq(sFree.Root and sFree.Root:FindFirstChild("CombatYawAlign") == nil, true, "Cleanup rimuove AlignOrientation")
+
+			mBlocked:Destroy()
+			mFree:Destroy()
+			return "OK"
+		end)
+
+		-- T06: KiHeal gating, risorse, reject e integrazione controller
+		runCase("T06_KiHeal_Controller_Integration", function()
+			local ctrl = CombatTravelController.CreateAndStart(nil, {
+				Diagnostics = { Level = "OFF" },
+				BindHeartbeat = false,
+				AutoKiHealEnabled = true,
+				Transport = {
+					TimeoutSec = 0.5,
+					MockInvoker = function(_, payload)
+						if payload == "REJECT" then
+							return true, { Success = false }
+						end
+						return true, { Success = true }
+					end,
+				},
+				RemoteContract = {
+					CastSkillRemote = "CastSkill_RF",
+					WeaponRequestRemote = "",
+					DodgeRemote = "",
+					KiHealPayload = "REJECT",
+					DemonMarkOnPayload = nil,
+					DemonMarkOffPayload = nil,
+					EquipAxePayload = nil,
+					DashPayloadBuilder = nil,
+					ExpectedAxeName = nil,
+					Destination = nil,
+				},
+			})
+
+			local m = createMockModel({ health = 20 })
+			m:SetAttribute("Ki", 80)
+			m:SetAttribute("MaxKi", 100)
+			ctrl:GetStore():BindCharacterModel(m)
+
+			ctrl:StepOnce()
+			assertEq(ctrl:GetStore():GetCoreState().KiHealCount, 0, "Reject non deve incrementare KiHealCount")
+			assertEq((ctrl:GetStore():GetCoreState().KiHealNextReadyAt - os.clock()) < 2.0, true, "Reject non applica cooldown pieno")
+
+			ctrl:Destroy()
+			m:Destroy()
+			return "OK"
+		end)
+
+		-- T07: Demon Mark <-> Axe FSM integrato nel Controller (ExpectedAxeName, anti-spam, timeout recovery)
+		runCase("T07_DemonMark_Axe_FSM_Integration", function()
+			local m = createMockModel({ health = 100, demonMark = false, weaponEquipped = false, toolName = "OtherSkillTool" })
+			local attacks = 0
+			local dmCalls = 0
+			local allowDm = false
+
+			local sg, _, _, _ = createMockSkillGui()
+
+			local coreCfg = Core.DefaultConfig()
+			coreCfg.DmExpireConfirmSec = 0.04
+			coreCfg.DmRetryCooldownSec = 0.30
+			coreCfg.AxeEquipRetrySec = 0.02
+			coreCfg.AxeAttackIntervalSec = 0
+
+			local ctrl = CombatTravelController.CreateAndStart(nil, {
+				CoreConfig = coreCfg,
+				Diagnostics = { Level = "OFF" },
+				BindHeartbeat = false,
+				CombatFsmEnabled = true,
+				UiReader = { YellowConfirmSec = 0, DiscoverIntervalSec = 0.25 },
+				Transport = {
+					TimeoutSec = 0.5,
+					MockInvoker = function(remoteName, payload)
+						if remoteName == "CastSkill_RF" and payload == "DM_ON" then
+							dmCalls += 1
+							if not allowDm then
+								return true, false
+							end
+							m:SetAttribute("DemonMark", true)
+							return true, true
+						elseif remoteName == "CastSkill_RF" and payload == "DM_OFF" then
+							m:SetAttribute("DemonMark", false)
+							return true, true
+						elseif remoteName == "WeaponRequest_RF" then
+							m:SetAttribute("WeaponEquipped", true)
+							return true, true
+						end
+						return false, false
+					end,
+				},
+				RemoteContract = {
+					CastSkillRemote = "CastSkill_RF",
+					WeaponRequestRemote = "WeaponRequest_RF",
+					DodgeRemote = "",
+					KiHealPayload = nil,
+					DemonMarkOnPayload = "DM_ON",
+					DemonMarkOffPayload = "DM_OFF",
+					EquipAxePayload = "EQUIP",
+					DashPayloadBuilder = nil,
+					ExpectedAxeName = "KrampusAxe",
+					Destination = nil,
+				},
+				OnAttackReady = function()
+					attacks += 1
+				end,
+			})
+
+			assertEq(Core.IsAxeEquipped(m, "KrampusAxe"), false, "Tool non-ascia non deve risultare equipaggiato")
+
+			ctrl:GetUiReader():SetGuiRootOverride(sg)
+			ctrl:GetStore():BindCharacterModel(m)
+
+			ctrl:StepOnce()
+			assertEq(dmCalls, 1, "Un tentativo DM_ON")
+			assertEq(ctrl:GetStore():GetCoreState().CombatPhase, "AXE_EQUIPPING", "Passa ad AXE_EQUIPPING dopo reject")
+
+			ctrl:StepOnce()
+			assertEq(dmCalls, 1, "Nessuno spam DM_ON durante backoff")
+			assertEq(ctrl:GetStore():GetCoreState().CombatPhase, "AXE_WINDOW", "Equip conferma ingresso in AXE_WINDOW")
+
+			ctrl:StepOnce()
+			assertEq(attacks, 1, "Attacca in AXE_WINDOW")
+
+			allowDm = true
+			task.wait(coreCfg.DmRetryCooldownSec + 0.04)
+			ctrl:StepOnce()
+			assertEq(ctrl:GetStore():GetCoreState().CombatPhase, "DEMON_MARK", "Attiva DEMON_MARK dopo backoff")
+
+			m:SetAttribute("DemonMark", false)
+			ctrl:StepOnce()
+			task.wait(coreCfg.DmExpireConfirmSec + 0.03)
+			ctrl:StepOnce()
+			assertEq(ctrl:GetStore():GetCoreState().CombatPhase, "AXE_EQUIPPING", "Scadenza DM torna ad AXE_EQUIPPING")
+
+			local st = ctrl:GetStore():GetCoreState()
+			st.CombatPhase = "DM_ACTIVATING"
+			st.InFlightUntil = os.clock() - 0.1
+			local genBefore = st.TransitionGen
+			ctrl:StepOnce()
+			assertEq(st.CombatPhase, "IDLE", "Timeout DM_ACTIVATING deve recuperare a IDLE")
+			assertEq(st.TransitionGen > genBefore, true, "TransitionGen deve incrementare su timeout")
+
+			ctrl:Destroy()
+			sg:Destroy()
+			m:Destroy()
+			return "OK"
+		end)
+
+		-- T08: UiSignalReader reset quando HUD nascosto + parsing cooldown intero + FindEventButton
+		runCase("T08_UiSignalReader_And_EventButton", function()
+			local log = DiagnosticsLogger.new({ Level = "OFF" })
+			local reader = UiSignalReader.new(nil, { YellowConfirmSec = 0, DiscoverIntervalSec = 0.25 }, log)
+			local sg, dm, _, cdLabel = createMockSkillGui()
+
+			reader:SetGuiRootOverride(sg)
+			local sig1 = reader:Tick(os.clock())
+			assertEq(sig1.HudVisible, true, "HUD deve risultare visibile")
+			assertEq(sig1.RingReadyYellow, true, "Cerchio giallo rilevato")
+
+			cdLabel.Text = "7"
+			cdLabel.Visible = true
+			local sig2 = reader:Tick(os.clock() + 0.05)
+			assertEq(sig2.KiHealCooldownActive, true, "Cooldown intero bianco deve essere rilevato")
+			assertEq(sig2.KiHealCooldownLeftSec, 7, "Secondi cooldown letti esattamente")
+
+			dm.Visible = false
+			local sig3 = reader:Tick(os.clock() + 0.1)
+			assertEq(sig3.HudVisible, false, "HUD nascosto")
+			assertEq(sig3.RingDrained, false, "RingDrained deve resettarsi quando HUD e' nascosto")
+
+			local badLabel = Instance.new("TextLabel")
+			badLabel.Text = "Christmas Event"
+			badLabel.Visible = true
+			badLabel.Parent = sg
+
+			local btn = Instance.new("TextButton")
+			btn.Text = "Christmas Event"
+			btn.Visible = true
+			btn.Active = true
+			btn.Parent = sg
+
+			local found = reader:FindEventButton("Christmas Event")
+			assertEq(found, btn, "Deve trovare il vero GuiButton e ignorare la TextLabel")
+
+			reader:Destroy()
+			sg:Destroy()
+			return "OK"
+		end)
+
+		-- T09: Destination Flow (solo su Player valido in Play Solo)
+		runCase("T09_Destination_Flow_Authorized", function()
+			local player = Players.LocalPlayer or Players:GetPlayers()[1]
+			if not player then
+				return "SKIP"
+			end
+
+			local ctrl = CombatTravelController.CreateAndStart(player, {
+				Diagnostics = { Level = "OFF" },
+				BindHeartbeat = false,
+				Transport = {
+					TimeoutSec = 0.5,
+					MockInvoker = function(remoteName, _)
+						if remoteName == "Beacons_RF" then
+							return true, true
+						elseif remoteName == "Servers_RF" then
+							return true, { { Id = "srv-1", Players = 14, Max = 15 } }
+						end
+						return false, nil
+					end,
+				},
+				RemoteContract = {
+					CastSkillRemote = "",
+					WeaponRequestRemote = "",
+					DodgeRemote = "",
+					KiHealPayload = nil,
+					DemonMarkOnPayload = nil,
+					DemonMarkOffPayload = nil,
+					EquipAxePayload = nil,
+					DashPayloadBuilder = nil,
+					ExpectedAxeName = nil,
+					Destination = {
+						BeaconRemote = "Beacons_RF",
+						AttuneEventPayload = { Action = "Attune", Id = "ChristmasEvent" },
+						ServersRemote = "Servers_RF",
+						ListEventServersPayload = { Action = "List", World = "ChristmasEvent" },
+						JoinServerPayloadBuilder = function(id)
+							return { Id = id }
+						end,
+						JoinRemote = nil,
+					},
+				},
+			})
+
+			local okList, statusList = ctrl:RequestDestinationHop(nil, nil)
+			assertEq(okList, true, "Lista deve riuscire")
+			assertEq(statusList, "LIST_RETRIEVED_ONLY", "Lista non equivale a join confermato")
+
+			local okMissing, statusMissing = ctrl:RequestDestinationHop("srv-1", nil)
+			assertEq(okMissing, false, "Join senza meccanismo deve fallire subito")
+			assertEq(statusMissing, "MISSING_JOIN_MECHANISM", "Codice errore esatto")
+
+			ctrl:Destroy()
+			return "OK"
+		end)
+
+		return results
+	end
+
+	return {
+		RunAll = RunAll,
+	}
+end)()
+
+-- =====================================================================
+-- [8] BOOTSTRAP CENTRALIZZATO & RUNNER CONFIGURABILE
+-- =====================================================================
+
+local Bootstrap = (function()
+	local activeController: CombatTravelControllerInstance? = nil
+	local runtimeConns: { RBXScriptConnection } = {}
+	local started = false
+
+	local function resolveDiagLevel(localPlayer: Player?): DiagLevel
+		local attr = if localPlayer then localPlayer:GetAttribute("CombatDiagLevel") else nil
+		if attr == "OFF" or attr == "ERROR" or attr == "WARN" or attr == "INFO" or attr == "TRACE" then
+			return attr
+		end
+		return RUNTIME_CONFIG.DiagnosticsLevel
+	end
+
+	local function isTestModeEnabled(localPlayer: Player?): boolean
+		if RUNTIME_CONFIG.TestMode then
+			return true
+		end
+		if script:GetAttribute("RunCombatTests") == true then
+			return true
+		end
+		if localPlayer and localPlayer:GetAttribute("RunCombatTests") == true then
+			return true
+		end
+		return false
+	end
+
+	local function runTests()
+		local results = IntegrationSuite.RunAll()
+		local passed, failed, skipped = 0, 0, 0
+		for _, item in ipairs(results) do
+			if item.Status == "PASS" then
+				passed += 1
+				print(string.format("[PASS] %s (%s)", item.Name, item.Detail))
+			elseif item.Status == "SKIP" then
+				skipped += 1
+				warn(string.format("[SKIP] %s (%s)", item.Name, item.Detail))
+			else
+				failed += 1
+				warn(string.format("[FAIL] %s: %s", item.Name, item.Detail))
+			end
+		end
+		print(string.format("[CombatTravelTests] Totale=%d | PASS=%d | FAIL=%d | SKIP=%d", #results, passed, failed, skipped))
+	end
+
+	local function Stop()
+		for _, conn in ipairs(runtimeConns) do
+			conn:Disconnect()
+		end
+		table.clear(runtimeConns)
+
+		if activeController then
+			activeController:Destroy()
+			activeController = nil
+		end
+		started = false
+	end
+
+	local function Start()
+		if started then
+			Stop()
+		end
+		started = true
+
+		local localPlayer = Players.LocalPlayer
+		local testMode = isTestModeEnabled(localPlayer)
+		if testMode then
+			runTests()
+			if not RUNTIME_CONFIG.StartControllerAfterTests then
+				started = false
+				return
+			end
+		elseif not RUNTIME_CONFIG.StartControllerOnBoot then
+			started = false
+			return
+		end
+
+		if not localPlayer then
+			warn("[CombatTravelBootstrap] LocalPlayer non disponibile: controller runtime non avviato.")
+			started = false
+			return
+		end
+
+		local ctrl = CombatTravelController.CreateAndStart(localPlayer, {
+			Diagnostics = {
+				Level = resolveDiagLevel(localPlayer),
+				EchoToOutput = RUNTIME_CONFIG.DiagnosticsEcho,
+				MaxHistory = RUNTIME_CONFIG.DiagnosticsMaxHistory,
+			},
+			Transport = {
+				RemoteRoot = ReplicatedStorage,
+				TimeoutSec = RUNTIME_CONFIG.TransportTimeoutSec,
+			},
+			RemoteContract = RUNTIME_CONFIG.RemoteContract,
+			BindHeartbeat = true,
+			MovementEnabled = RUNTIME_CONFIG.MovementEnabled,
+			AutoKiHealEnabled = RUNTIME_CONFIG.AutoKiHealEnabled,
+			CombatFsmEnabled = RUNTIME_CONFIG.CombatFsmEnabled,
+		})
+		activeController = ctrl
+
+		table.insert(runtimeConns, localPlayer:GetAttributeChangedSignal("CombatDiagLevel"):Connect(function()
+			if activeController and not activeController:IsDestroyed() then
+				activeController:GetLogger():SetLevel(resolveDiagLevel(localPlayer))
+			end
+		end))
+
+		table.insert(runtimeConns, localPlayer.AncestryChanged:Connect(function(_, newParent)
+			if newParent == nil then
+				Stop()
+			end
+		end))
+
+		table.insert(runtimeConns, script.Destroying:Connect(function()
+			Stop()
+		end))
+	end
+
+	local function GetController(): CombatTravelControllerInstance?
+		return activeController
+	end
+
+	return {
+		Start = Start,
+		Stop = Stop,
+		GetController = GetController,
+	}
+end)()
+
+Bootstrap.Start()
