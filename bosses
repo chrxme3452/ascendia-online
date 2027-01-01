@@ -1,15 +1,22 @@
 -- =====================================================================
---  ASCENDIA ONLINE - COMBAT ENGINE V6 (ZERO-ALLOC HOT LOOP + DM LEASE)
+--  ASCENDIA ONLINE - KRAMPUS AFK ENGINE V8 (DEDICATO & MODULARE)
 --  Moduli:
---   [1] Diag                  - Telemetria & Reason Log su eventi DM
---   [2] NetTransport          - NetRay async con buffer preallocati & timeout
---   [3] DmMachine             - Ownership / Lease bloccato anti-caduta
---   [4] TargetLockService     - Primary Lock esclusivo + multi-check terminale
---   [5] InputController       - Sprint Toggle (hysteresis) + Analog/Key Hold
---   [6] CameraTracker         - Visual Lock dt-independent + anti-clipping
---   [7] DashController        - Dash contestuali nella postura + clearance
---   [8] LocomotionEngine      - Spline/Noise multi-strato, inerzia, whisker slide
---   [9] UIReader & Combat     - Throttled UI Reader + Skill/M1/Smart Equip
+--   [1]  Diag                  - Telemetria essenziale & fallback logger
+--   [2]  WaypointStore         - Persistenza JSON su disco (4 Waypoint + URL)
+--   [3]  NetTransport          - Buffer statici Cobalt preallocati & Async
+--   [4]  LobbyInspector        - Conteggio player Lv 200 (LocalPlayer incluso)
+--   [5]  UIReader              - Stamina, Cooldown KiHeal & Cerchio Giallo DM
+--   [6]  KiHealController      - Auto KiHeal su HP < soglia con buffer Cobalt
+--   [7]  DmMachine             - Lease idempotente DM (no timer fissi)
+--   [8]  AxeController         - Gestione Ascia esclusiva in AXE_WINDOW
+--   [9]  PhaseCoordinator      - Alternanza DEMON_MARK <-> AXE_WINDOW
+--   [10] TargetLockService     - Lock esclusivo "Krampus" + attesa tra gli alberi
+--   [11] ThreatPredictor       - Euristica AoE/proiettili (zero GetDescendants in caldo)
+--   [12] InputController       - Sprint Toggle (hysteresis) + Analog/Key Hold
+--   [13] CameraTracker         - Visual Lock dt-independent + anti-clipping
+--   [14] DashController        - Dash validati + soglia riserva stamina 40%
+--   [15] LocomotionEngine      - Fisica organica, curve multi-strato, whisker slide
+--   [16] BeaconHopMachine      - Server Hop deterministico 14/15 -> 13/15 + queue_on_teleport
 -- =====================================================================
 
 if not game:IsLoaded() then
@@ -24,6 +31,8 @@ end
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService        = game:GetService("RunService")
 local UserInputService  = game:GetService("UserInputService")
+local HttpService       = game:GetService("HttpService")
+local GuiService        = game:GetService("GuiService")
 local LocalPlayer       = Players.LocalPlayer
 
 local VirtualUser = nil
@@ -32,8 +41,9 @@ pcall(function() VirtualUser = game:GetService("VirtualUser") end)
 local VirtualInputManager = nil
 pcall(function() VirtualInputManager = game:GetService("VirtualInputManager") end)
 
-local VISUAL_LOCK_BIND = "AscendiaV6CameraTracker"
-local INPUT_HOLD_BIND  = "AscendiaV6AnalogHold"
+local VISUAL_LOCK_BIND = "AscendiaV8KrampusCam"
+local INPUT_HOLD_BIND  = "AscendiaV8KrampusHold"
+local WAYPOINT_FILE    = "ascendia_krampus_waypoints.json"
 
 -- ---------------------------------------------------------------------
 -- Cleanup istanza precedente
@@ -61,24 +71,25 @@ for _, url in ipairs({
     end
 end
 if not Rayfield then
-    warn("[Ascendia V6] Impossibile caricare Rayfield.")
+    warn("[Krampus V8] Impossibile caricare Rayfield.")
     return
 end
 
 local Window = Rayfield:CreateWindow({
-    Name = "Ascendia - Engine V6",
-    LoadingTitle = "Ascendia V6",
-    LoadingSubtitle = "Organic Physics + DM Lease",
+    Name = "Ascendia - Krampus V8",
+    LoadingTitle = "Krampus AFK Engine V8",
+    LoadingSubtitle = "Target Krampus + Beacon Hop",
     ConfigurationSaving = {
         Enabled = true,
         FolderName = "RayConfig",
-        FileName = "AscendiaEngineV6",
+        FileName = "AscendiaKrampusV8",
     },
     Discord = { Enabled = false },
     KeySystem = false,
 })
 
-local MainTab     = Window:CreateTab("Combat", 4483362458)
+local MainTab     = Window:CreateTab("Krampus AFK", 4483362458)
+local WaypointTab = Window:CreateTab("Waypoint & Hop", 4483362458)
 local SettingsTab = Window:CreateTab("Impostazioni", 4483362458)
 local DebugTab    = Window:CreateTab("Debug", 4483362458)
 
@@ -86,8 +97,40 @@ local DebugTab    = Window:CreateTab("Debug", 4483362458)
 -- CONFIGURAZIONE
 -- =====================================================================
 local Cfg = {
-    TargetFilter = "",
-    MaxSearchDistance = 450,
+    TargetName = "Krampus",
+    MaxSearchDistance = 650,
+    DiscoveryFallbackInterval = 0.45,
+
+    -- Requisito Lobby & Server Hop
+    MinLv200Players = 5,
+    LobbyGraceSec = 2.5,
+    HopConfirmTimeoutSec = 8.0,
+    HopMaxScrollPasses = 2,
+    ScriptUrl = tostring(GENV.__KrampusUrl or ""),
+    AutoResumeOnHop = true,
+
+    -- Risorse & KiHeal (Cobalt esatto)
+    StaminaReserveThreshold = 0.40,  -- sotto 40% trattiene dash/abilita' non critici
+    MinStaminaCriticalDash = 0.12,   -- soglia minima assoluta per schivate d'emergenza
+    KiHealHpThreshold = 0.50,        -- attiva KiHeal sotto 50% HP
+    KiHealCooldownSec = 8.0,         -- fallback cooldown se non leggibile da UI
+    KiHealDebounceSec = 1.4,
+    KiHealMinStamina = 0.05,
+
+    -- Alternanza DEMON_MARK <-> AXE_WINDOW
+    AlternationEnabled = true,
+    YellowConfirmSec = 0.20,
+    DmExpireConfirmSec = 0.45,
+    AllowHiddenHudFallback = false,
+
+    -- Axe Window
+    AxeEquipInterval = 2.0,
+    AxeAttackInterval = 0.11,
+    AxeRangePad = 8.4,
+    AxeSmartEquip = true,
+    UseVirtualInputManager = true,
+    UseVirtualUser = true,
+    UseMouse1Click = false,
 
     -- CameraTracker
     VisualLockEnabled = false,
@@ -96,7 +139,7 @@ local Cfg = {
     CameraMinHorizDist = 3.2,
 
     -- InputController
-    InputMode = "AnalogHold",        -- AnalogHold | KeyHold
+    InputMode = "AnalogHold",
     SprintUseKeyToggle = false,
     SprintEnableDistPad = 8.5,
     SprintDisableDistPad = 2.4,
@@ -104,81 +147,115 @@ local Cfg = {
     MoveKeyDebounceSec = 0.12,
 
     -- Locomozione Organica
-    MinOrbitPad = 2.4,
-    MaxOrbitPad = 6.5,
-    AttackRangePad = 8.5,
-    SkillRangePad = 15.0,
+    MinOrbitPad = 2.6,
+    MaxOrbitPad = 6.8,
     AccelRate = 6.8,
-    BrakeRate = 11.0,
-    TurnSpeedCombat = 10.5,
+    BrakeRate = 11.2,
+    TurnSpeedCombat = 10.8,
     TurnSpeedRun = 7.8,
     WhiskerRange = 6.8,
-    WhiskerIntervalSec = 0.065,      -- throttling raycast per zero sprechi FPS
+    WhiskerIntervalNormal = 0.065,
+    WhiskerIntervalLowFps = 0.125,
     KnockbackVelThreshold = 46,
 
-    -- DashController
-    ApproachDashMin = 0.75,
-    ApproachDashMax = 1.25,
+    -- Dash & Schivata Predittiva
     CombatDashEnabled = true,
-    CombatDashMin = 1.05,
-    CombatDashMax = 1.85,
-    DashBurstChance = 0.28,
+    DashCooldownSec = 0.45,
+    DashIFrameSec = 0.24,
     DashInFlightTimeout = 0.60,
     DashClearanceDist = 7.0,
-    MinStaminaForDash = 0.12,
-    MinStaminaForSkill = 0.08,
+    ApproachDashMin = 0.75,
+    ApproachDashMax = 1.25,
+    CombatDashMin = 1.15,
+    CombatDashMax = 1.95,
+    DashBurstChance = 0.25,
 
-    -- DmMachine (Ownership Lease)
-    DemonEngageDist = 95,
+    -- ThreatPredictor
+    ThreatScanRadius = 75,
+    ThreatCpaHorizonSec = 0.58,
+    ThreatImpactMargin = 5.6,
+    BossLungeSpeed = 38,
+
+    -- DmMachine
+    DemonEngageDist = 115,
     DemonEngageConfirmSec = 0.16,
-    DemonDespawnConfirmSec = 0.80,   -- anti-flicker robusto su animazioni/lag
-    DemonDeadChecksRequired = 2,     -- 2 check consecutivi di morte reale
-    DemonDebounceSec = 0.50,
-
-    -- Combat & Equip
-    UseRealTimeUI = true,
-    IncludeFrostBreath = false,
-    DemonClapCd = 7.5,
-    HellblazeCd = 11.0,
-    FrostBreathCd = 9.0,
-    AttackInterval = 0.10,
-    EquipInterval = 4.0,
-    SmartEquip = true,
-    EquipCheckAttr = true,           -- evita spam WeaponRequest_RF se non usa Tool
+    DemonDespawnConfirmSec = 1.10,
+    DemonDeadChecksRequired = 3,
+    DemonDebounceSec = 0.55,
     LockRefresh = 8.0,
-    UseVirtualInputManager = true,
-    UseVirtualUser = true,
-    UseMouse1Click = false,
 }
 
 -- =====================================================================
 -- STATO PREALLOCATO (ZERO ALLOCAZIONI NEI LOOP CALDI)
 -- =====================================================================
+local MAX_THREATS = 24
+local threatPool = table.create(MAX_THREATS)
+for i = 1, MAX_THREATS do
+    threatPool[i] = {
+        active = false, inst = nil, root = nil,
+        lastX = 0, lastY = 0, lastZ = 0,
+        vx = 0, vy = 0, vz = 0,
+        radius = 6, expiresAt = 0, tag = "",
+    }
+end
+
 local State = {
     Alive = true,
     Ready = false,
+    ScriptStartAt = os.clock(),
     MasterBusy = false,
+    MasterActive = false,
     Running = {},
     Toggles = {},
     Conns = {},
+    VfxWatchConns = {},
 
-    -- TargetLockService
+    -- Lobby & Hop
+    Lv200Count = 0,
+    Lv200Summary = "",
+    LobbyRequirementMet = false,
+    LastLobbyScanAt = 0,
+
+    Hop = {
+        Active = false,
+        Step = "IDLE",               -- IDLE | MOVE_TO_BEACON_TREES | MOVE_TO_BEACON | USE_BEACON | OPEN_CHRISTMAS_EVENT | SCAN_AND_SCROLL_SERVER_LIST | CLICK_JOIN | WAIT_TELEPORT
+        StartJobId = game.JobId,
+        CurrentServerName = "",
+        TriedRows = {},
+        TeleportFailed = false,
+        CycleCount = 0,
+        LastError = "",
+    },
+
+    -- 4 Waypoint persistenti
+    Waypoints = {
+        BeaconPos    = nil,          -- "Posizione Beacon"
+        BeaconTrees  = nil,          -- "Alberi vicino al Beacon"
+        KrampusPos   = nil,          -- "Posizione Krampus"
+        KrampusTrees = nil,          -- "Alberi vicino a Krampus"
+    },
+    ResumeAfterHopFlag = false,
+
+    -- Fase globale combattimento
+    CombatPhase = "IDLE",            -- IDLE | WAIT_TREES | DEMON_MARK | AXE_WINDOW | HOPPING
+
+    -- TargetLockService (Esclusivo Krampus)
     LockedTarget = nil,
     LockedRoot = nil,
     LockedHum = nil,
-    PrimaryBaseName = "",
-    TargetRadius = 3.2,
+    TargetRadius = 3.5,
     TargetConns = {},
     DeadCheckStreak = 0,
     MissingSince = 0,
     LocalDeadSince = 0,
+    LastDiscoveryAt = 0,
     MobFolder = nil,
     TeardownInProgress = false,
 
     -- DmMachine Ownership / Lease
     DmLease = {
         Active = false,
-        State = "IDLE",              -- IDLE | ACTIVATING | ACTIVE | DEACTIVATING
+        State = "IDLE",
         LeaseId = 0,
         OwnerTarget = nil,
         AcquiredAt = 0,
@@ -189,9 +266,59 @@ local State = {
         AutoEnabled = false,
         EngageCandidate = nil,
         EngageSeenAt = 0,
+        ObservedAttrName = nil,
+        ObservedServerTrue = false,
+        ObservedUiDrained = false,
+        ExpireSeenSince = 0,
     },
 
-    -- InputController (tabelle preallocate mutate in-place)
+    -- AxeController
+    Axe = {
+        Enabled = false,
+        LastEquipAttemptAt = 0,
+        ComboHits = 0,
+        ComboTarget = 6,
+        NextAttackAt = 0,
+    },
+
+    -- KiHealController
+    KiHeal = {
+        LastCastAt = 0,
+        NextReadyAt = 0,
+        InFlightUntil = 0,
+        Count = 0,
+    },
+
+    -- UIReader
+    UI = {
+        LastScanAt = 0,
+        DmButtonFrame = nil,
+        DmRingTargets = {},
+        StaminaFill = nil,
+        StaminaBg = nil,
+        KiHealSlot = nil,
+        StaminaRatio = 1,
+        StaminaLowSince = 0,
+        HpRatio = 1,
+        KiHealOnCd = false,
+        KiHealCdLeft = 0,
+        HudVisible = false,
+        RingYellowFull = false,
+        RingYellowSince = 0,
+        RingYellowConfirmed = false,
+        RingDrainedOrCharging = false,
+        KeyBuckets = {},
+    },
+
+    -- ThreatPredictor
+    Threats = threatPool,
+    LastThreatEvalAt = 0,
+    ThreatEscapeX = 0,
+    ThreatEscapeZ = 0,
+    ThreatUrgency = 0,
+    ThreatReason = "",
+
+    -- InputController
     SprintToggle = false,
     SprintDesired = false,
     SprintDesiredSince = 0,
@@ -206,17 +333,20 @@ local State = {
     -- CameraTracker
     LockActive = false,
 
-    -- LocomotionEngine (stato continuo & spline)
+    -- LocomotionEngine
     NoiseSeed = math.random(1, 999),
-    AsymBias = (math.random() < 0.5) and 0.14 or -0.14,
+    AsymBias = (math.random() < 0.5) and 0.16 or -0.16,
     MovePhase = "IDLE",
-    CombatIntent = "PRESSURE",       -- PRESSURE | FEINT_SPACE | FLANK_SWEEP | APPROACH_ARC
+    CombatIntent = "PRESSURE",
     IntentUntil = 0,
     LastDt = 0.016,
     FpsSmooth = 60,
+    StepCostMs = 0,
+    RaycastsThisSec = 0,
+    RaycastsLastSec = 0,
+    RaycastWindowAt = 0,
 
-    VelX = 0,
-    VelZ = 0,
+    VelX = 0, VelZ = 0,
     InertiaMag = 0,
     ActualSpeed = 0,
     OrbitSign = 1.0,
@@ -232,22 +362,18 @@ local State = {
     StuckTimer = 0,
     LastDist = math.huge,
 
-    -- Allineamento ritardato tra sguardo, busto e traiettoria
-    GazeX = 0,
-    GazeZ = -1,
-    TorsoX = 0,
-    TorsoZ = -1,
-
-    -- Throttling Whiskers (evita raycast a 60/144Hz)
+    GazeX = 0, GazeZ = -1,
+    TorsoX = 0, TorsoZ = -1,
     NextWhiskerAt = 0,
-    AvoidX = 0,
-    AvoidZ = 0,
+    AvoidX = 0, AvoidZ = 0,
     Avoiding = false,
 
     -- DashController
     DashQueue = 0,
     DashInFlightUntil = 0,
+    LastDashAt = 0,
     DashingUntil = 0,
+    IFrameUntil = 0,
     PostDashSettleUntil = 0,
     NextApproachDash = 0,
     NextCombatDash = 0,
@@ -255,37 +381,10 @@ local State = {
     PreDashPos = nil,
     PreDashAt = 0,
 
-    -- Combat
+    -- KiLock
     KiLockedTarget = nil,
     KiLockedAt = 0,
     KiLockInFlightUntil = 0,
-    NextDemonClap = 0,
-    NextHellblaze = 0,
-    NextFrostBreath = 0,
-    SkillInFlightUntil = 0,
-    CastingUntil = 0,
-    ComboHits = 0,
-    ComboTarget = 6,
-
-    -- UIReader
-    UI = {
-        LastScan = 0,
-        HotbarContainer = nil,
-        Slots = {},
-        StaminaFill = nil,
-        StaminaBg = nil,
-        BossTimerLbl = nil,
-        StaminaRatio = 1,
-        StaminaLowSince = 0,
-        ClapOnCd = false,
-        ClapCdLeft = 0,
-        ClapCdSince = 0,
-        BlazeOnCd = false,
-        BlazeCdLeft = 0,
-        BlazeCdSince = 0,
-        RespawnText = nil,
-        KeyBuckets = {},             -- riutilizzata con table.clear
-    },
 
     -- Stats & Diag
     KillCount = 0,
@@ -293,9 +392,11 @@ local State = {
     LastFightDur = nil,
     BestFightDur = nil,
     TotalFightDur = 0,
+    FallbackLogged = {},
     DiagHistory = {},
 }
 
+-- Buffer esatti (uint8, offset 0)
 local BYTES = {
     Equip = {
         209, 3, 0, 64, 7, 82, 101, 113, 117, 101, 115, 116,
@@ -310,6 +411,12 @@ local BYTES = {
         64, 6, 84, 97, 114, 103, 101, 116,
         64,
     },
+    -- Buffer esatto catturato da Cobalt per KiHeal
+    KiHeal = {
+        209, 2, 0, 64, 6, 65, 99, 116, 105, 111, 110,
+        64, 4, 67, 97, 115, 116, 64, 5, 83, 107, 105, 108, 108,
+        64, 6, 75, 105, 72, 101, 97, 108,
+    },
     DodgeW       = { 209, 1, 0, 64, 9, 100, 105, 114, 101, 99, 116, 105, 111, 110, 64, 1, 87 },
     DodgeA       = { 209, 1, 0, 64, 9, 100, 105, 114, 101, 99, 116, 105, 111, 110, 64, 1, 65 },
     DodgeS       = { 209, 1, 0, 64, 9, 100, 105, 114, 101, 99, 116, 105, 111, 110, 64, 1, 83 },
@@ -318,7 +425,6 @@ local BYTES = {
     SprintOff    = { 209, 1, 0, 64, 9, 115, 112, 114, 105, 110, 116, 105, 110, 103, 48, 0 },
     DemonMarkOn  = { 209, 2, 0, 64, 6, 65, 99, 116, 105, 111, 110, 64, 9, 68, 101, 109, 111, 110, 77, 97, 114, 107, 64, 2, 79, 110, 48, 1 },
     DemonMarkOff = { 209, 2, 0, 64, 6, 65, 99, 116, 105, 111, 110, 64, 9, 68, 101, 109, 111, 110, 77, 97, 114, 107, 64, 2, 79, 110, 48, 0 },
-    CastPrefix   = { 209, 2, 0, 64, 6, 65, 99, 116, 105, 111, 110, 64, 4, 67, 97, 115, 116, 64, 5, 83, 107, 105, 108, 108, 64 },
 }
 
 -- ---------------------------------------------------------------------
@@ -345,10 +451,6 @@ local function fmtDur(sec)
     return string.format("%.1fs", sec)
 end
 
-local function stripUuid(name)
-    return (string.gsub(name, "%-%x+%-%x+%-%x+%-%x+%-%x+$", ""))
-end
-
 local function getCharacter()
     local folder = workspace:FindFirstChild("Characters")
     return (folder and folder:FindFirstChild(LocalPlayer.Name)) or LocalPlayer.Character
@@ -365,8 +467,7 @@ local function getHumanoid()
 end
 
 local function isPlayerAlive()
-    local hum = getHumanoid()
-    local hrp = getRoot()
+    local hum, hrp = getHumanoid(), getRoot()
     return hum ~= nil and hrp ~= nil and hum.Health > 0 and hum:GetState() ~= Enum.HumanoidStateType.Dead
 end
 
@@ -379,7 +480,6 @@ local function getMobRoot(mob)
     return (r and r:IsA("BasePart")) and r or nil
 end
 
--- Lettura robusta della salute: non dichiara mai morto un boss con Attribute HP > 0
 local function getMobHealth(mob, allowAttr)
     if not mob or not mob.Parent then return false, 0, 0 end
     local attrHp = mob:GetAttribute("Health") or mob:GetAttribute("HP")
@@ -389,11 +489,10 @@ local function getMobHealth(mob, allowAttr)
     if hum then
         local st = hum:GetState()
         local humAlive = (st ~= Enum.HumanoidStateType.Dead and hum.Health > 0)
-        if not humAlive and type(attrHp) == "number" and attrHp > 0 then
-            return true, attrHp, (type(attrMax) == "number" and attrMax or attrHp)
-        end
-        if type(attrHp) == "number" and attrHp > 0 then
-            return true, attrHp, (type(attrMax) == "number" and attrMax or hum.MaxHealth)
+        if type(attrHp) == "number" then
+            local mhp = (type(attrMax) == "number" and attrMax > 0) and attrMax or math.max(hum.MaxHealth, attrHp)
+            if attrHp > 0 then return true, attrHp, mhp end
+            if not humAlive then return false, 0, mhp end
         end
         return humAlive, hum.Health, hum.MaxHealth
     end
@@ -401,61 +500,184 @@ local function getMobHealth(mob, allowAttr)
     if allowAttr and type(attrHp) == "number" then
         return attrHp > 0, attrHp, (type(attrMax) == "number" and attrMax or attrHp)
     end
+    if allowAttr then
+        for _, key in ipairs({ "Health", "HP", "CurrentHealth" }) do
+            local v = mob:FindFirstChild(key)
+            if v and (v:IsA("NumberValue") or v:IsA("IntValue")) then
+                local mv = mob:FindFirstChild("MaxHealth") or mob:FindFirstChild("MaxHP")
+                local mhp = (mv and (mv:IsA("NumberValue") or mv:IsA("IntValue"))) and mv.Value or v.Value
+                return v.Value > 0, v.Value, mhp
+            end
+        end
+    end
     return false, 0, 0
 end
 
 local function safeRun(tag, fn)
     local ok, err = xpcall(fn, debug.traceback)
     if not ok then
-        warn("[Ascendia V6][" .. tostring(tag) .. "] " .. tostring(err))
+        warn("[Krampus V8][" .. tostring(tag) .. "] " .. tostring(err))
     end
     return ok
 end
 
+local function countRaycast(origin, dir, params)
+    local now = os.clock()
+    if now - State.RaycastWindowAt >= 1.0 then
+        State.RaycastsLastSec = State.RaycastsThisSec
+        State.RaycastsThisSec = 0
+        State.RaycastWindowAt = now
+    end
+    State.RaycastsThisSec = State.RaycastsThisSec + 1
+    return workspace:Raycast(origin, dir, params)
+end
+
 -- =====================================================================
--- [1] DIAG (Log mirati senza rumore inutile)
+-- [1] DIAG
 -- =====================================================================
 local Diag = {}
 
 function Diag.Log(eventCode, detail)
     local line = string.format(
-        "[%.2f] %s | lease=%d dm=%s(%s) | phase=%s/%s | vel=%.1f in=%.2f | dashQ=%d | tgt=%s%s",
+        "[%.2f] %s | phase=%s | dm=%s(L%d:%s) | lv200=%d | hp=%.0f%% stam=%.0f%% | hop=%s | cpu=%.2fms%s",
         os.clock(),
         tostring(eventCode),
-        State.DmLease.LeaseId,
+        State.CombatPhase,
         State.DmLease.State,
+        State.DmLease.LeaseId,
         State.DmLease.LastReason,
-        State.MovePhase,
-        State.CombatIntent,
-        State.ActualSpeed,
-        State.InertiaMag,
-        State.DashQueue,
-        State.LockedTarget and State.LockedTarget.Name or "nil",
+        State.Lv200Count,
+        State.UI.HpRatio * 100,
+        State.UI.StaminaRatio * 100,
+        State.Hop.Step,
+        State.StepCostMs,
         detail and (" [" .. tostring(detail) .. "]") or ""
     )
     State.DiagHistory[#State.DiagHistory + 1] = line
-    if #State.DiagHistory > 75 then
+    if #State.DiagHistory > 85 then
         table.remove(State.DiagHistory, 1)
     end
 end
 
+function Diag.LogFallbackOnce(key, message)
+    if State.FallbackLogged[key] then return end
+    State.FallbackLogged[key] = true
+    Diag.Log("FALLBACK_" .. key, message)
+end
+
 function Diag.Summary()
     return string.format(
-        "DM=%s (L%d:%s) | %s/%s | Vel=%.1f In=%.2f | DashQ=%d | FPS=%.0f",
+        "Fase=%s | DM=%s | Lv200=%d/%d | HP=%.0f%% Stam=%.0f%% | RingY=%s | Hop=%s | %.2fms %.0fFPS",
+        State.CombatPhase,
         State.DmLease.State,
-        State.DmLease.LeaseId,
-        State.DmLease.LastReason,
-        State.MovePhase,
-        State.CombatIntent,
-        State.ActualSpeed,
-        State.InertiaMag,
-        State.DashQueue,
+        State.Lv200Count,
+        Cfg.MinLv200Players,
+        State.UI.HpRatio * 100,
+        State.UI.StaminaRatio * 100,
+        tostring(State.UI.RingYellowConfirmed),
+        State.Hop.Step,
+        State.StepCostMs,
         State.FpsSmooth
     )
 end
 
 -- =====================================================================
--- [2] NETTRANSPORT (Buffer preallocati per comandi statici)
+-- [2] WAYPOINTSTORE (PERSISTENZA JSON SU DISCO)
+-- =====================================================================
+local WaypointStore = {}
+
+local function hasFileApi()
+    return type(writefile) == "function" and type(readfile) == "function"
+end
+
+local function fileExists(path)
+    if type(isfile) == "function" then
+        local ok, res = pcall(isfile, path)
+        return ok and res == true
+    elseif type(hasfile) == "function" then
+        local ok, res = pcall(hasfile, path)
+        return ok and res == true
+    end
+    local ok = pcall(readfile, path)
+    return ok
+end
+
+local function serializeWaypoint(cf)
+    local p, lv = cf.Position, cf.LookVector
+    return {
+        x = p.X, y = p.Y, z = p.Z,
+        lx = lv.X, ly = lv.Y, lz = lv.Z,
+        savedAt = os.time(),
+    }
+end
+
+function WaypointStore.GetVector(key)
+    local wp = State.Waypoints[key]
+    if wp and type(wp.x) == "number" and type(wp.y) == "number" and type(wp.z) == "number" then
+        return Vector3.new(wp.x, wp.y, wp.z)
+    end
+    return nil
+end
+
+function WaypointStore.SaveToDisk()
+    if not hasFileApi() then
+        Diag.LogFallbackOnce("NO_WRITEFILE", "Executor senza writefile/readfile: waypoint solo in RAM")
+        return false
+    end
+    local payload = {
+        Waypoints = State.Waypoints,
+        ScriptUrl = Cfg.ScriptUrl,
+        ResumeAfterHop = State.ResumeAfterHopFlag,
+    }
+    local ok, encoded = pcall(function() return HttpService:JSONEncode(payload) end)
+    if not ok then return false end
+    local wok = pcall(writefile, WAYPOINT_FILE, encoded)
+    return wok
+end
+
+function WaypointStore.LoadFromDisk()
+    if not hasFileApi() or not fileExists(WAYPOINT_FILE) then return false end
+    local ok, raw = pcall(readfile, WAYPOINT_FILE)
+    if not ok or type(raw) ~= "string" or raw == "" then return false end
+    local dok, data = pcall(function() return HttpService:JSONDecode(raw) end)
+    if not dok or type(data) ~= "table" then return false end
+
+    if type(data.Waypoints) == "table" then
+        for _, k in ipairs({ "BeaconPos", "BeaconTrees", "KrampusPos", "KrampusTrees" }) do
+            local w = data.Waypoints[k]
+            if type(w) == "table" and type(w.x) == "number" then
+                State.Waypoints[k] = w
+            end
+        end
+    end
+    if type(data.ScriptUrl) == "string" and data.ScriptUrl ~= "" and Cfg.ScriptUrl == "" then
+        Cfg.ScriptUrl = data.ScriptUrl
+    end
+    if data.ResumeAfterHop == true then
+        State.ResumeAfterHopFlag = true
+    end
+    Diag.Log("WAYPOINTS_LOADED_JSON")
+    return true
+end
+
+function WaypointStore.SaveCurrent(key, labelName)
+    local hrp = getRoot()
+    if not hrp then
+        toast("Waypoint", "Personaggio non trovato.")
+        return false
+    end
+    State.Waypoints[key] = serializeWaypoint(hrp.CFrame)
+    local saved = WaypointStore.SaveToDisk()
+    local p = hrp.Position
+    toast("Waypoint: " .. labelName, string.format("%.0f, %.0f, %.0f%s", p.X, p.Y, p.Z, saved and " (JSON OK)" or " (RAM)"))
+    Diag.Log("WP_SAVED", key)
+    return true
+end
+
+WaypointStore.LoadFromDisk()
+
+-- =====================================================================
+-- [3] NETTRANSPORT (BUFFER STATICI PREALLOCATI)
 -- =====================================================================
 local NetTransport = {}
 local STATIC_BUFFERS = {}
@@ -473,7 +695,7 @@ local function buildBuffer(prefix, suffixStr)
 end
 
 for k, arr in pairs(BYTES) do
-    if k ~= "KiLockPrefix" and k ~= "CastPrefix" then
+    if k ~= "KiLockPrefix" then
         STATIC_BUFFERS[k] = buildBuffer(arr, nil)
     end
 end
@@ -512,10 +734,472 @@ function NetTransport.InvokeDynamicAsync(remoteName, prefix, suffixStr, onDone)
 end
 
 -- =====================================================================
--- [3] DM MACHINE (EXPLICIT OWNERSHIP / LEASE PROTETTO)
+-- [4] LOBBYINSPECTOR (CONTEGGIO PLAYER LV 200 SENZA DEX)
+-- =====================================================================
+local LobbyInspector = {}
+
+local LEVEL_KEYS = { "Level", "Lvl", "Lv", "LEVEL" }
+local FOLDER_KEYS = { "leaderstats", "Data", "Stats", "PlayerData", "Profile", "Info" }
+
+local function parseLevelValue(v)
+    if type(v) == "number" then return v end
+    if type(v) == "string" then
+        local n = tonumber(string.match(v, "(%d+)"))
+        return n
+    end
+    return nil
+end
+
+function LobbyInspector.GetPlayerLevel(plr)
+    if not plr then return nil end
+
+    -- 1. Attributi diretti su Player
+    for _, k in ipairs(LEVEL_KEYS) do
+        local n = parseLevelValue(plr:GetAttribute(k))
+        if n then return n end
+    end
+
+    -- 2. Folder comuni (leaderstats / Data / Stats...)
+    for _, fName in ipairs(FOLDER_KEYS) do
+        local folder = plr:FindFirstChild(fName)
+        if folder then
+            for _, k in ipairs(LEVEL_KEYS) do
+                local valObj = folder:FindFirstChild(k)
+                if valObj and (valObj:IsA("IntValue") or valObj:IsA("NumberValue") or valObj:IsA("StringValue")) then
+                    local n = parseLevelValue(valObj.Value)
+                    if n then return n end
+                end
+            end
+        end
+    end
+
+    -- 3. Attributi sul Character + BillboardGui su Head/HumanoidRootPart (O(1) per player)
+    local charsFolder = workspace:FindFirstChild("Characters")
+    local char = (charsFolder and charsFolder:FindFirstChild(plr.Name)) or plr.Character
+    if char then
+        for _, k in ipairs(LEVEL_KEYS) do
+            local n = parseLevelValue(char:GetAttribute(k))
+            if n then return n end
+        end
+        for _, partName in ipairs({ "Head", "HumanoidRootPart" }) do
+            local part = char:FindFirstChild(partName)
+            if part then
+                for _, ch in ipairs(part:GetChildren()) do
+                    if ch:IsA("BillboardGui") then
+                        for _, desc in ipairs(ch:GetDescendants()) do
+                            if desc:IsA("TextLabel") and desc.Visible then
+                                local txt = desc.Text
+                                local lvMatch = string.match(txt, "[Ll][Vv][Ll]?%.?%s*:?%s*(%d+)")
+                                    or string.match(txt, "[Ll]evel%s*:?%s*(%d+)")
+                                    or string.match(txt, "%[(%d+)%]")
+                                if lvMatch then
+                                    local n = tonumber(lvMatch)
+                                    if n then return n end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    return nil
+end
+
+function LobbyInspector.Scan()
+    local list = Players:GetPlayers()
+    local count200 = 0
+    local parts = {}
+
+    for i = 1, #list do
+        local p = list[i]
+        local lv = LobbyInspector.GetPlayerLevel(p)
+        if lv and lv >= 200 then
+            count200 = count200 + 1
+            parts[#parts + 1] = p.Name .. ":200"
+        elseif lv then
+            parts[#parts + 1] = p.Name .. ":" .. tostring(lv)
+        else
+            parts[#parts + 1] = p.Name .. ":?"
+        end
+    end
+
+    State.Lv200Count = count200
+    State.LobbyRequirementMet = (count200 >= Cfg.MinLv200Players)
+    State.Lv200Summary = table.concat(parts, ", ")
+    State.LastLobbyScanAt = os.clock()
+    return count200, State.LobbyRequirementMet
+end
+
+-- =====================================================================
+-- [5] UIREADER (YELLOW RING + STAMINA + KIHEAL CD)
+-- =====================================================================
+local UIReader = {}
+
+local function isGuiVisible(gui)
+    local node = gui
+    while node and not node:IsA("LayerCollector") do
+        if node:IsA("GuiObject") and not node.Visible then return false end
+        node = node.Parent
+    end
+    return node ~= nil and node.Enabled
+end
+
+local function isYellowColor(col)
+    return col.R >= 0.72 and col.G >= 0.56 and col.B <= 0.36
+        and (col.R > col.B * 2.0) and (col.G > col.B * 1.65)
+end
+
+local function checkGradientYellowAndFull(grad)
+    local hasYellow = false
+    for _, kp in ipairs(grad.Color.Keypoints) do
+        if isYellowColor(kp.Value) then hasYellow = true break end
+    end
+    if not hasYellow then return false, 0 end
+    local minVis, opaqueCount = 1.0, 0
+    local kps = grad.Transparency.Keypoints
+    for i = 1, #kps do
+        local v = 1 - kps[i].Value
+        if v < minVis then minVis = v end
+        if v >= 0.5 then opaqueCount = opaqueCount + 1 end
+    end
+    if minVis >= 0.45 then return true, 1.0 end
+    return true, opaqueCount / math.max(1, #kps)
+end
+
+local DM_NAME_HINTS = { "demon", "mark", "transform", "awaken", "devil", "form", "mode" }
+local DM_KEY_HINTS  = { ["B"] = true, ["G"] = true, ["T"] = true, ["V"] = true, ["X"] = true, ["Z"] = true }
+
+local function scoreDmButtonCandidate(frame, vp)
+    if not frame:IsA("GuiObject") or not isGuiVisible(frame) then return -1 end
+    local sz, pos = frame.AbsoluteSize, frame.AbsolutePosition
+    if sz.X < 28 or sz.Y < 28 or sz.X > 180 or sz.Y > 180 then return -1 end
+    if pos.Y < vp.Y * 0.42 then return -1 end
+
+    local score = 0
+    local fullLower = string.lower(frame:GetFullName())
+    for _, h in ipairs(DM_NAME_HINTS) do
+        if string.find(fullLower, h, 1, true) then score = score + 60 end
+    end
+
+    local hasCircle, hasRing = false, false
+    for _, d in ipairs(frame:GetDescendants()) do
+        if d:IsA("UICorner") then
+            hasCircle = true
+        elseif d:IsA("UIStroke") or d:IsA("UIGradient") then
+            hasRing = true
+        elseif d:IsA("TextLabel") and d.Visible then
+            local txt = string.upper(trim(d.Text))
+            if DM_KEY_HINTS[txt] then score = score + (txt == "B" and 45 or 25) end
+        elseif d:IsA("ImageLabel") or d:IsA("Frame") then
+            local nl = string.lower(d.Name)
+            if string.find(nl, "ring", 1, true) or string.find(nl, "crown", 1, true)
+                or string.find(nl, "circle", 1, true) or string.find(nl, "charge", 1, true)
+                or string.find(nl, "progress", 1, true) or string.find(nl, "glow", 1, true) then
+                hasRing = true
+                score = score + 20
+            end
+        end
+    end
+    if hasCircle then score = score + 15 end
+    if hasRing then score = score + 20 end
+    if math.abs(sz.X - sz.Y) <= 10 then score = score + 10 end
+    return (score >= 45) and score or -1
+end
+
+function UIReader.Discover()
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    local cam = workspace.CurrentCamera
+    if not pg or not cam then return end
+    local vp = cam.ViewportSize
+    local ui = State.UI
+
+    -- 1. Pulsante + corona Demon Mark
+    if not (ui.DmButtonFrame and ui.DmButtonFrame.Parent) then
+        local bestBtn, bestScore = nil, 0
+        for _, inst in ipairs(pg:GetDescendants()) do
+            if inst:IsA("Frame") or inst:IsA("ImageButton") or inst:IsA("ImageLabel") or inst:IsA("TextButton") then
+                local sc = scoreDmButtonCandidate(inst, vp)
+                if sc > bestScore then bestScore, bestBtn = sc, inst end
+            end
+        end
+        if bestBtn then
+            local container = bestBtn.Parent
+            if container and container:IsA("GuiObject") and container.AbsoluteSize.X <= 160 and container.AbsoluteSize.Y <= 160 then
+                local nl = string.lower(bestBtn.Name)
+                if string.find(nl, "icon", 1, true) or string.find(nl, "ring", 1, true) then
+                    bestBtn = container
+                end
+            end
+            ui.DmButtonFrame = bestBtn
+            table.clear(ui.DmRingTargets)
+            ui.DmRingTargets[1] = bestBtn
+            for _, d in ipairs(bestBtn:GetDescendants()) do
+                if d:IsA("UIStroke") or d:IsA("UIGradient") or d:IsA("ImageLabel") or d:IsA("Frame") then
+                    ui.DmRingTargets[#ui.DmRingTargets + 1] = d
+                end
+            end
+            Diag.Log("UI_DM_BUTTON_CACHED", bestBtn:GetFullName())
+        else
+            Diag.LogFallbackOnce("DM_UI_BTN", "Pulsante/corona DM non trovato automaticamente")
+        end
+    end
+
+    -- 2. Slot KiHeal (Alt / KiHeal)
+    if not (ui.KiHealSlot and ui.KiHealSlot.Parent) then
+        for _, inst in ipairs(pg:GetDescendants()) do
+            if (inst:IsA("TextLabel") or inst:IsA("Frame") or inst:IsA("ImageButton")) and isGuiVisible(inst) then
+                local pos = inst.AbsolutePosition
+                if pos.Y > vp.Y * 0.55 then
+                    local nl = string.lower(inst.Name)
+                    local txt = inst:IsA("TextLabel") and string.upper(trim(inst.Text)) or ""
+                    if string.find(nl, "kiheal", 1, true) or string.find(nl, "heal", 1, true) or txt == "ALT" then
+                        local slot = inst:IsA("TextLabel") and inst.Parent or inst
+                        if slot and slot:IsA("GuiObject") and slot.AbsoluteSize.X <= 140 then
+                            ui.KiHealSlot = slot
+                            break
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    -- 3. Stamina Bar
+    if not (ui.StaminaFill and ui.StaminaFill.Parent and ui.StaminaBg and ui.StaminaBg.Parent) then
+        local bestBar, bestParent, bestScore = nil, nil, 0
+        for _, inst in ipairs(pg:GetDescendants()) do
+            if (inst:IsA("Frame") or inst:IsA("ImageLabel")) and isGuiVisible(inst) then
+                local pos, sz = inst.AbsolutePosition, inst.AbsoluteSize
+                if pos.X < vp.X * 0.35 and pos.Y < vp.Y * 0.25 and sz.X > 45 and sz.Y >= 5 and sz.Y <= 34 then
+                    local col = inst:IsA("ImageLabel") and inst.ImageColor3 or inst.BackgroundColor3
+                    local tr = inst:IsA("ImageLabel") and inst.ImageTransparency or inst.BackgroundTransparency
+                    local nl = string.lower(inst:GetFullName())
+                    local nameMatch = string.find(nl, "stam", 1, true) or string.find(nl, "energy", 1, true) or string.find(nl, "ki", 1, true)
+                    local isBlue = tr < 0.5 and col.B > 0.45 and col.B > col.R * 1.3
+                    if nameMatch or isBlue then
+                        local par = inst.Parent
+                        if par and par:IsA("GuiObject") and par.AbsoluteSize.X >= sz.X then
+                            local sc = sz.X + (nameMatch and 500 or 0)
+                            if sc > bestScore then bestScore, bestBar, bestParent = sc, inst, par end
+                        end
+                    end
+                end
+            end
+        end
+        if bestBar and bestParent then
+            ui.StaminaFill, ui.StaminaBg = bestBar, bestParent
+        else
+            Diag.LogFallbackOnce("STAMINA_BAR", "Barra Stamina non trovata, uso attributi/fallback")
+        end
+    end
+end
+
+function UIReader.InspectDemonMarkRing(now)
+    local ui = State.UI
+    local btn = ui.DmButtonFrame
+    if not btn or not btn.Parent or not isGuiVisible(btn) then
+        ui.HudVisible = false
+        ui.RingYellowFull = false
+        ui.RingYellowSince = 0
+        ui.RingYellowConfirmed = false
+        return
+    end
+
+    ui.HudVisible = true
+    local yellowHits, fillRatio = 0, 1.0
+    local hasActiveCdText, hasPartialProgress = false, false
+
+    for i = 1, #ui.DmRingTargets do
+        local obj = ui.DmRingTargets[i]
+        if obj and obj.Parent then
+            if obj:IsA("UIStroke") and obj.Enabled and obj.Transparency < 0.45 then
+                if isYellowColor(obj.Color) then yellowHits = yellowHits + 1 end
+            elseif obj:IsA("UIGradient") and obj.Enabled then
+                local okY, ratio = checkGradientYellowAndFull(obj)
+                if okY then
+                    yellowHits = yellowHits + 1
+                    fillRatio = math.min(fillRatio, ratio)
+                    if ratio < 0.92 then hasPartialProgress = true end
+                end
+            elseif obj:IsA("ImageLabel") and obj.Visible and obj.ImageTransparency < 0.45 then
+                if isYellowColor(obj.ImageColor3) then yellowHits = yellowHits + 1 end
+                local nl = string.lower(obj.Name)
+                if string.find(nl, "fill", 1, true) or string.find(nl, "progress", 1, true) or string.find(nl, "charge", 1, true) then
+                    if obj.Size.Y.Scale > 0.02 and obj.Size.Y.Scale < 0.94 then
+                        hasPartialProgress = true
+                        fillRatio = math.min(fillRatio, obj.Size.Y.Scale)
+                    elseif obj.Size.X.Scale > 0.02 and obj.Size.X.Scale < 0.94 then
+                        hasPartialProgress = true
+                        fillRatio = math.min(fillRatio, obj.Size.X.Scale)
+                    end
+                end
+            elseif obj:IsA("Frame") and obj.Visible and obj.BackgroundTransparency < 0.45 then
+                if isYellowColor(obj.BackgroundColor3) then yellowHits = yellowHits + 1 end
+                local nl = string.lower(obj.Name)
+                if string.find(nl, "cooldown", 1, true) or string.find(nl, "overlay", 1, true) then
+                    if btn.AbsoluteSize.Y > 8 then
+                        local rY = obj.AbsoluteSize.Y / btn.AbsoluteSize.Y
+                        if rY > 0.04 and rY < 0.97 then hasPartialProgress = true end
+                    end
+                end
+            end
+        end
+    end
+
+    for _, child in ipairs(btn:GetChildren()) do
+        if child:IsA("TextLabel") and child.Visible and child.TextTransparency < 0.8 then
+            local n = tonumber(string.match(trim(child.Text), "^(%d+%.?%d*)s?$"))
+            if n and n > 0 and n < 120 then hasActiveCdText = true break end
+        end
+    end
+
+    local isFullYellow = (yellowHits >= 1) and (fillRatio >= 0.94) and (not hasPartialProgress) and (not hasActiveCdText)
+    ui.RingYellowFull = isFullYellow
+    ui.RingDrainedOrCharging = (not isFullYellow) and (hasPartialProgress or hasActiveCdText or yellowHits == 0)
+
+    if isFullYellow then
+        if ui.RingYellowSince == 0 then
+            ui.RingYellowSince = now
+        elseif (now - ui.RingYellowSince) >= Cfg.YellowConfirmSec then
+            ui.RingYellowConfirmed = true
+        end
+    else
+        ui.RingYellowSince = 0
+        ui.RingYellowConfirmed = false
+    end
+end
+
+local function readSlotCooldown(slot)
+    if not slot or not slot.Parent then return false, 0 end
+    local foundCd, cdSec = false, 0
+    for _, d in ipairs(slot:GetDescendants()) do
+        if d:IsA("TextLabel") and d.Visible and d.TextTransparency < 0.85 then
+            local t = trim(d.Text)
+            local n = tonumber(string.match(t, "^(%d+%.?%d*)s?$"))
+            if n and n > 0 and n < 120 then
+                local nl, col = string.lower(d.Name), d.TextColor3
+                local isCd = (col.R > 0.55 and col.G < 0.50 and col.B < 0.50) or string.find(t, ".", 1, true)
+                if isCd or string.find(nl, "cd", 1, true) or string.find(nl, "cool", 1, true) then
+                    foundCd, cdSec = true, math.max(cdSec, n)
+                end
+            end
+        elseif (d:IsA("Frame") or d:IsA("ImageLabel")) and d ~= slot and d.Visible and slot.AbsoluteSize.Y > 8 then
+            local nl = string.lower(d.Name)
+            if string.find(nl, "cooldown", 1, true) or string.find(nl, "cd", 1, true) then
+                local rY = d.AbsoluteSize.Y / slot.AbsoluteSize.Y
+                local tr = d:IsA("ImageLabel") and d.ImageTransparency or d.BackgroundTransparency
+                if tr < 0.85 and rY > 0.03 and rY < 0.97 then foundCd = true end
+            end
+        end
+    end
+    return foundCd, cdSec
+end
+
+local function readRealStamina()
+    local char = getCharacter()
+    if char then
+        local s = char:GetAttribute("Stamina") or char:GetAttribute("CurrentStamina") or char:GetAttribute("Energy")
+        local m = char:GetAttribute("MaxStamina") or char:GetAttribute("MaxEnergy")
+        if type(s) == "number" and type(m) == "number" and m > 0 then return math.clamp(s / m, 0, 1) end
+    end
+    local ls = LocalPlayer:GetAttribute("Stamina") or LocalPlayer:GetAttribute("CurrentStamina")
+    local lm = LocalPlayer:GetAttribute("MaxStamina")
+    if type(ls) == "number" and type(lm) == "number" and lm > 0 then return math.clamp(ls / lm, 0, 1) end
+
+    local fill, bg = State.UI.StaminaFill, State.UI.StaminaBg
+    if fill and bg and fill.Parent and bg.Parent and bg.AbsoluteSize.X > 10 then
+        return math.clamp(fill.AbsoluteSize.X / bg.AbsoluteSize.X, 0, 1)
+    end
+    return 1
+end
+
+local function readRealHpRatio()
+    local hum = getHumanoid()
+    if hum and hum.MaxHealth > 0 then
+        return math.clamp(hum.Health / hum.MaxHealth, 0, 1)
+    end
+    local char = getCharacter()
+    if char then
+        local h = char:GetAttribute("Health") or char:GetAttribute("HP")
+        local mh = char:GetAttribute("MaxHealth") or char:GetAttribute("MaxHP")
+        if type(h) == "number" and type(mh) == "number" and mh > 0 then
+            return math.clamp(h / mh, 0, 1)
+        end
+    end
+    return 1
+end
+
+function UIReader.Tick()
+    local now = os.clock()
+    if now - State.UI.LastScanAt >= 3.0 then
+        State.UI.LastScanAt = now
+        UIReader.Discover()
+    end
+
+    local ratio = readRealStamina()
+    if ratio < Cfg.MinStaminaCriticalDash then
+        if State.UI.StaminaLowSince == 0 then
+            State.UI.StaminaLowSince = now
+        elseif (now - State.UI.StaminaLowSince) > 4.0 and now > State.DashingUntil + 1.5 then
+            ratio = 1
+        end
+    else
+        State.UI.StaminaLowSince = 0
+    end
+    State.UI.StaminaRatio = ratio
+    State.UI.HpRatio = readRealHpRatio()
+
+    local khCd, khSec = readSlotCooldown(State.UI.KiHealSlot)
+    State.UI.KiHealOnCd = khCd
+    State.UI.KiHealCdLeft = khSec
+    if khCd and khSec > 0 then
+        State.KiHeal.NextReadyAt = math.max(State.KiHeal.NextReadyAt, now + khSec + 0.08)
+    end
+
+    UIReader.InspectDemonMarkRing(now)
+end
+
+-- =====================================================================
+-- [6] KIHEAL CONTROLLER (BUFFER COBALT ESATTO)
+-- =====================================================================
+local KiHealController = {}
+
+function KiHealController.Tick(enabled)
+    if not enabled or not State.Alive or not isPlayerAlive() then return end
+    local now = os.clock()
+    local kh = State.KiHeal
+
+    if State.UI.HpRatio >= Cfg.KiHealHpThreshold then return end
+    if now < kh.InFlightUntil or now < kh.NextReadyAt then return end
+    if (now - kh.LastCastAt) < Cfg.KiHealDebounceSec then return end
+    if State.UI.KiHealOnCd then return end
+    if State.UI.StaminaRatio < Cfg.KiHealMinStamina then return end
+
+    kh.LastCastAt = now
+    kh.InFlightUntil = now + 0.70
+    kh.NextReadyAt = now + Cfg.KiHealCooldownSec
+
+    NetTransport.InvokeStaticAsync("CastSkill_RF", "KiHeal", function(ok)
+        kh.InFlightUntil = 0
+        if ok then
+            kh.Count = kh.Count + 1
+            Diag.Log("KI_HEAL_CAST", string.format("HP=%.0f%%", State.UI.HpRatio * 100))
+        else
+            kh.NextReadyAt = os.clock() + 1.5
+        end
+    end)
+end
+
+-- =====================================================================
+-- [7] DM MACHINE, [8] AXE CONTROLLER, [9] PHASE COORDINATOR
 -- =====================================================================
 local DmMachine = {}
+local AxeController = {}
+local PhaseCoordinator = {}
 local TargetLockService = {}
+local ThreatPredictor = {}
 local InputController = {}
 local CameraTracker = {}
 local DashController = {}
@@ -524,38 +1208,89 @@ local TERMINAL_REASONS = {
     TERMINATE_DEAD    = true,
     TERMINATE_DESPAWN = true,
     PLAYER_DEAD       = true,
+    SERVER_HOP        = true,
     EXPLICIT_STOP     = true,
 }
+
+local DM_ATTR_CANDIDATES = { "DemonMark", "DemonMarkActive", "Transformed", "MarkActive" }
+
+local function probeCharacterDmSignal(char)
+    if not char then return nil, nil end
+    for i = 1, #DM_ATTR_CANDIDATES do
+        local name = DM_ATTR_CANDIDATES[i]
+        local v = char:GetAttribute(name)
+        if type(v) == "boolean" then return name, v end
+    end
+    if char:FindFirstChild("DemonMark", true) then return "CHILD_DemonMark", true end
+    return nil, nil
+end
+
+function DmMachine.ObserveServerSignal(now)
+    local lease = State.DmLease
+    if lease.State ~= "ACTIVE" or not lease.Active then
+        lease.ExpireSeenSince = 0
+        return false
+    end
+
+    local attrName, attrVal = probeCharacterDmSignal(getCharacter())
+    if attrVal == true then
+        lease.ObservedAttrName = attrName
+        lease.ObservedServerTrue = true
+        lease.ExpireSeenSince = 0
+        return false
+    end
+
+    if State.UI.HudVisible and State.UI.RingDrainedOrCharging and (now - lease.ConfirmedAt) >= 1.5 then
+        lease.ObservedUiDrained = true
+    end
+
+    local serverEnded = false
+    if lease.ObservedServerTrue and attrVal == false then
+        serverEnded = true
+    elseif lease.ObservedUiDrained and State.UI.HudVisible and (not State.UI.RingYellowFull) and (now - lease.ConfirmedAt) >= 3.0 then
+        if attrName == nil then serverEnded = true end
+    end
+
+    if serverEnded then
+        if lease.ExpireSeenSince == 0 then
+            lease.ExpireSeenSince = now
+        elseif (now - lease.ExpireSeenSince) >= Cfg.DmExpireConfirmSec then
+            return true
+        end
+    else
+        lease.ExpireSeenSince = 0
+    end
+    return false
+end
 
 function DmMachine.TryAcquireLease(mob, dist)
     local lease = State.DmLease
     local now = os.clock()
 
-    if not State.Alive or not lease.AutoEnabled or State.TeardownInProgress then return end
-    if not mob or mob ~= State.LockedTarget or not isPlayerAlive() then return end
-    if dist > Cfg.DemonEngageDist then return end
+    if not State.Alive or not lease.AutoEnabled or State.TeardownInProgress then return false end
+    if not State.LobbyRequirementMet or State.Hop.Active then return false end
+    if not mob or mob ~= State.LockedTarget or not isPlayerAlive() then return false end
+    if dist > Cfg.DemonEngageDist then return false end
+    if lease.State ~= "IDLE" or lease.Active then return false end
+    if (now - lease.LastChangeAt) < Cfg.DemonDebounceSec then return false end
 
-    -- Ownership gia' attivo o in corso per il target corrente -> blocco assoluto
-    if lease.State == "ACTIVE" or lease.State == "ACTIVATING" or lease.State == "DEACTIVATING" then
-        return
-    end
-    if lease.Active and lease.OwnerTarget == mob then
-        return
-    end
-    if (now - lease.LastChangeAt) < Cfg.DemonDebounceSec then
-        return
+    if State.CombatPhase == "AXE_WINDOW" then
+        if State.UI.HudVisible and not State.UI.RingYellowConfirmed then
+            return false
+        elseif not State.UI.HudVisible and not Cfg.AllowHiddenHudFallback then
+            return false
+        end
+    elseif State.UI.HudVisible and State.UI.DmButtonFrame and not State.UI.RingYellowConfirmed then
+        return false
     end
 
-    -- Conferma stabilita' reale dell'ingaggio prima di acquisire il lease
     if lease.EngageCandidate ~= mob then
-        lease.EngageCandidate = mob
-        lease.EngageSeenAt = now
-        return
+        lease.EngageCandidate, lease.EngageSeenAt = mob, now
+        return false
     end
-    if (now - lease.EngageSeenAt) < Cfg.DemonEngageConfirmSec then
-        return
-    end
+    if (now - lease.EngageSeenAt) < Cfg.DemonEngageConfirmSec then return false end
 
+    AxeController.SetEnabled(false)
     lease.LeaseId = lease.LeaseId + 1
     local myLeaseId = lease.LeaseId
     lease.State = "ACTIVATING"
@@ -563,53 +1298,57 @@ function DmMachine.TryAcquireLease(mob, dist)
     lease.AcquiredAt = now
     lease.LastChangeAt = now
     lease.InFlightUntil = now + 0.80
+    lease.ObservedServerTrue = false
+    lease.ObservedUiDrained = false
+    lease.ExpireSeenSince = 0
     lease.LastReason = "LEASE_ACQUIRING"
 
     local sent = NetTransport.InvokeStaticAsync("CastSkill_RF", "DemonMarkOn", function(ok)
         lease.InFlightUntil = 0
         if myLeaseId ~= lease.LeaseId then return end
-
         if not State.Alive or State.TeardownInProgress or State.LockedTarget ~= mob then
-            -- Target gia' chiuso durante il volo -> revoca immediata
-            lease.Active = true
-            lease.State = "ACTIVE"
+            lease.Active, lease.State = true, "ACTIVE"
             DmMachine.RevokeLease("TERMINATE_DESPAWN")
             return
         end
-
         if ok then
-            lease.Active = true
-            lease.State = "ACTIVE"
+            lease.Active, lease.State = true, "ACTIVE"
             lease.ConfirmedAt = os.clock()
-            lease.LastReason = "LEASE_CONFIRMED_ACTIVE"
+            lease.LastReason = "LEASE_CONFIRMED"
+            State.CombatPhase = "DEMON_MARK"
             Diag.Log("DM_LEASE_ACQUIRED")
         else
-            -- Errore rete in attivazione: rollback pulito a IDLE per ritentare
-            lease.Active = false
-            lease.State = "IDLE"
-            lease.OwnerTarget = nil
+            lease.Active, lease.State, lease.OwnerTarget = false, "IDLE", nil
             lease.LastReason = "ACTIVATE_NET_FAIL"
         end
     end)
 
     if not sent then
-        lease.InFlightUntil = 0
-        lease.Active = false
-        lease.State = "IDLE"
-        lease.OwnerTarget = nil
+        lease.InFlightUntil, lease.Active, lease.State, lease.OwnerTarget = 0, false, "IDLE", nil
         lease.LastReason = "REMOTE_MISSING"
-    end
-end
-
--- Unica funzione in grado di spegnere DM. Accetta SOLO eventi terminali confermati.
-function DmMachine.RevokeLease(terminalReason)
-    if not TERMINAL_REASONS[terminalReason] then
         return false
     end
+    return true
+end
 
+function DmMachine.ReleaseToAxeWindow()
     local lease = State.DmLease
-    lease.EngageCandidate = nil
-    lease.EngageSeenAt = 0
+    if lease.State ~= "ACTIVE" then return end
+    lease.LeaseId = lease.LeaseId + 1
+    lease.Active, lease.State, lease.OwnerTarget = false, "IDLE", nil
+    lease.ObservedServerTrue, lease.ObservedUiDrained, lease.ExpireSeenSince = false, false, 0
+    lease.LastChangeAt = os.clock()
+    lease.LastReason = "EXPIRED_TO_AXE"
+    State.CombatPhase = "AXE_WINDOW"
+    AxeController.SetEnabled(true)
+    Diag.Log("PHASE_SWITCH_AXE_WINDOW")
+end
+
+function DmMachine.RevokeLease(terminalReason)
+    if not TERMINAL_REASONS[terminalReason] then return false end
+    local lease = State.DmLease
+    lease.EngageCandidate, lease.EngageSeenAt, lease.ExpireSeenSince = nil, 0, 0
+    lease.ObservedServerTrue, lease.ObservedUiDrained = false, false
 
     if lease.State == "IDLE" and not lease.Active then
         lease.OwnerTarget = nil
@@ -618,14 +1357,10 @@ function DmMachine.RevokeLease(terminalReason)
 
     lease.LeaseId = lease.LeaseId + 1
     local myLeaseId = lease.LeaseId
-    lease.Active = false
-    lease.State = "DEACTIVATING"
-    lease.OwnerTarget = nil
+    lease.Active, lease.State, lease.OwnerTarget = false, "DEACTIVATING", nil
     lease.LastChangeAt = os.clock()
     lease.InFlightUntil = os.clock() + 0.80
     lease.LastReason = terminalReason
-
-    -- Log esatto del motivo SOLO al momento della rimozione confermata
     Diag.Log("DM_LEASE_REMOVED", terminalReason)
 
     local sent = NetTransport.InvokeStaticAsync("CastSkill_RF", "DemonMarkOff", function(ok)
@@ -636,16 +1371,122 @@ function DmMachine.RevokeLease(terminalReason)
             NetTransport.InvokeStaticAsync("CastSkill_RF", "DemonMarkOff")
         end
     end)
-
     if not sent then
-        lease.InFlightUntil = 0
-        lease.State = "IDLE"
+        lease.InFlightUntil, lease.State = 0, "IDLE"
     end
     return true
 end
 
+function AxeController.SetEnabled(enable)
+    State.Axe.Enabled = enable
+    if not enable then State.Axe.ComboHits = 0 end
+end
+
+function AxeController.Step(now, mob, mobDist)
+    if not State.Axe.Enabled or State.CombatPhase ~= "AXE_WINDOW" then return end
+    if not isPlayerAlive() or not mob then return end
+
+    local char = getCharacter()
+    local axe = State.Axe
+
+    if Cfg.AxeSmartEquip and char and (now - axe.LastEquipAttemptAt) >= Cfg.AxeEquipInterval then
+        local hasTool = char:FindFirstChildWhichIsA("Tool") ~= nil
+        local attrEq = (char:GetAttribute("Equipped") == true or char:GetAttribute("WeaponEquipped") == true)
+        if not hasTool and not attrEq then
+            axe.LastEquipAttemptAt = now
+            NetTransport.InvokeStaticAsync("WeaponRequest_RF", "Equip")
+        end
+    end
+
+    if now < State.DashingUntil or State.ThreatUrgency > 0 then return end
+    if mobDist > (State.TargetRadius + Cfg.AxeRangePad) then return end
+    if now < axe.NextAttackAt then return end
+
+    axe.ComboHits = axe.ComboHits + 1
+    if axe.ComboHits >= axe.ComboTarget then
+        axe.ComboHits = 0
+        axe.ComboTarget = math.random(5, 8)
+        axe.NextAttackAt = now + randRange(0.18, 0.28)
+    else
+        axe.NextAttackAt = now + randRange(Cfg.AxeAttackInterval, Cfg.AxeAttackInterval + 0.04)
+    end
+
+    local tool = char and char:FindFirstChildWhichIsA("Tool")
+    if tool then pcall(function() tool:Activate() end) end
+
+    local cam = workspace.CurrentCamera
+    local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+    local cx, cy = vp.X * 0.5, vp.Y * 0.5
+
+    if Cfg.UseVirtualInputManager and VirtualInputManager and not UserInputService:GetFocusedTextBox() then
+        pcall(function()
+            VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, true, game, 1)
+            task.defer(function()
+                pcall(function() VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, false, game, 1) end)
+            end)
+        end)
+    end
+    if Cfg.UseVirtualUser and VirtualUser then
+        pcall(function()
+            VirtualUser:CaptureController()
+            VirtualUser:ClickButton1(Vector2.new(cx, cy), cam and cam.CFrame or CFrame.new())
+        end)
+    end
+    if Cfg.UseMouse1Click and type(mouse1click) == "function" and not UserInputService:GetFocusedTextBox() then
+        pcall(mouse1click)
+    end
+end
+
+function PhaseCoordinator.Tick()
+    if State.Hop.Active then
+        State.CombatPhase = "HOPPING"
+        AxeController.SetEnabled(false)
+        return
+    end
+    if not State.LobbyRequirementMet then
+        State.CombatPhase = "IDLE"
+        AxeController.SetEnabled(false)
+        return
+    end
+
+    local now = os.clock()
+    local mob, _, dist = TargetLockService.GetLocked()
+    if not mob then
+        State.CombatPhase = WaypointStore.GetVector("KrampusTrees") and "WAIT_TREES" or "IDLE"
+        AxeController.SetEnabled(false)
+        return
+    end
+
+    if State.DmLease.State == "ACTIVE" then
+        State.CombatPhase = "DEMON_MARK"
+        AxeController.SetEnabled(false)
+        if Cfg.AlternationEnabled and DmMachine.ObserveServerSignal(now) then
+            DmMachine.ReleaseToAxeWindow()
+        end
+        return
+    end
+
+    if State.DmLease.AutoEnabled then
+        if DmMachine.TryAcquireLease(mob, dist) then return end
+    end
+
+    if Cfg.AlternationEnabled and State.MasterActive and State.DmLease.State == "IDLE" then
+        if State.CombatPhase ~= "AXE_WINDOW" then
+            if State.UI.HudVisible and not State.UI.RingYellowConfirmed then
+                State.CombatPhase = "AXE_WINDOW"
+                AxeController.SetEnabled(true)
+                Diag.Log("PHASE_ENTER_AXE_WINDOW")
+            end
+        end
+    end
+
+    if State.CombatPhase == "AXE_WINDOW" then
+        AxeController.Step(now, mob, dist)
+    end
+end
+
 -- =====================================================================
--- [4] TARGETLOCKSERVICE (PRIMARY LOCK ESCLUSIVO & CONFERMA TERMINALE)
+-- [10] TARGETLOCKSERVICE (ESCLUSIVO "KRAMPUS")
 -- =====================================================================
 local function isIgnoredEntity(inst)
     for _, key in ipairs({ "Shop", "NPC", "_Setup", "Characters", "Pets", "Summons", "Mounts" }) do
@@ -655,23 +1496,28 @@ local function isIgnoredEntity(inst)
     for _, attrName in ipairs({ "Owner", "Summoner", "OwnerId", "Player" }) do
         if inst:GetAttribute(attrName) ~= nil then return true end
     end
+    local nl = string.lower(inst.Name)
+    if string.find(nl, "clone", 1, true) or string.find(nl, "minion", 1, true) or string.find(nl, "decoy", 1, true) then
+        return true
+    end
     return false
+end
+
+local function isKrampusModel(inst)
+    local nl = string.lower(inst.Name)
+    return string.find(nl, "krampus", 1, true) ~= nil
 end
 
 local function computeBodyRadius(mob, mRoot)
     if mRoot and mRoot:IsA("BasePart") then
-        return math.clamp(math.max(mRoot.Size.X, mRoot.Size.Z) * 0.55, 2.2, 5.2)
+        return math.clamp(math.max(mRoot.Size.X, mRoot.Size.Z) * 0.55, 2.5, 5.5)
     end
-    local torso = mob:FindFirstChild("Torso") or mob:FindFirstChild("UpperTorso")
-    if torso and torso:IsA("BasePart") then
-        return math.clamp(math.max(torso.Size.X, torso.Size.Z) * 0.55, 2.2, 5.2)
-    end
-    return 3.2
+    return 3.5
 end
 
 function TargetLockService.ClearInternal()
-    for _, c in ipairs(State.TargetConns) do
-        pcall(function() c:Disconnect() end)
+    for i = 1, #State.TargetConns do
+        pcall(function() State.TargetConns[i]:Disconnect() end)
     end
     table.clear(State.TargetConns)
     State.LockedTarget = nil
@@ -690,29 +1536,25 @@ function TargetLockService.ExecuteTeardown(terminalReason, recordKill)
         local hadTarget = (State.LockedTarget ~= nil)
         if recordKill and hadTarget and State.TargetSpawnAt > 0 then
             local dur = os.clock() - State.TargetSpawnAt
-            if dur > 0.5 and dur < 600 then
+            if dur > 0.5 and dur < 1200 then
                 State.KillCount = State.KillCount + 1
                 State.TotalFightDur = State.TotalFightDur + dur
                 State.LastFightDur = dur
-                if not State.BestFightDur or dur < State.BestFightDur then
-                    State.BestFightDur = dur
-                end
+                if not State.BestFightDur or dur < State.BestFightDur then State.BestFightDur = dur end
             end
         end
 
         CameraTracker.SetActive(false)
-        DashController.CancelAll(terminalReason)
-        InputController.ResetAll(terminalReason)
+        DashController.CancelAll()
+        ThreatPredictor.ClearAll()
+        InputController.ResetAll()
+        AxeController.SetEnabled(false)
 
+        State.CombatPhase = "IDLE"
         State.KiLockedTarget = nil
-        State.SkillInFlightUntil = 0
-        State.CastingUntil = 0
-        State.VelX, State.VelZ = 0, 0
-        State.InertiaMag = 0
-        State.AvoidX, State.AvoidZ = 0, 0
-        State.Avoiding = false
-        State.RecoverScale = 1.0
-        State.RecoverUntil = 0
+        State.VelX, State.VelZ, State.InertiaMag = 0, 0, 0
+        State.AvoidX, State.AvoidZ, State.Avoiding = 0, 0, false
+        State.RecoverScale, State.RecoverUntil = 1.0, 0
         State.StuckTimer = 0
         State.LastDist = math.huge
         State.MovePhase = "IDLE"
@@ -720,8 +1562,8 @@ function TargetLockService.ExecuteTeardown(terminalReason, recordKill)
         DmMachine.RevokeLease(terminalReason)
         TargetLockService.ClearInternal()
 
-        if hadTarget or terminalReason == "EXPLICIT_STOP" then
-            Diag.Log("TEARDOWN_COMPLETE", terminalReason)
+        if hadTarget or terminalReason == "EXPLICIT_STOP" or terminalReason == "SERVER_HOP" then
+            Diag.Log("TEARDOWN_DONE", terminalReason)
         end
     end)
 
@@ -730,17 +1572,13 @@ end
 
 function TargetLockService.IsLockedValid()
     local mob, root = State.LockedTarget, State.LockedRoot
-    if not mob or not mob.Parent or not root or not root.Parent then
-        return false
-    end
+    if not mob or not mob.Parent or not root or not root.Parent then return false end
     return (getMobHealth(mob, true))
 end
 
 function TargetLockService.GetLocked()
     local myRoot = getRoot()
-    if not myRoot or not TargetLockService.IsLockedValid() then
-        return nil, nil, math.huge
-    end
+    if not myRoot or not TargetLockService.IsLockedValid() then return nil, nil, math.huge end
     local mp, rp = myRoot.Position, State.LockedRoot.Position
     local dx, dy, dz = mp.X - rp.X, mp.Y - rp.Y, mp.Z - rp.Z
     return State.LockedTarget, State.LockedRoot, math.sqrt(dx * dx + dy * dy + dz * dz)
@@ -757,45 +1595,50 @@ function TargetLockService.LockOnto(mob, root)
     State.TargetSpawnAt = os.clock()
     State.DeadCheckStreak = 0
     State.MissingSince = 0
-    if State.PrimaryBaseName == "" then
-        State.PrimaryBaseName = stripUuid(mob.Name)
-    end
     local myRoot = getRoot()
     State.LastDist = myRoot and (myRoot.Position - root.Position).Magnitude or math.huge
 
     if State.LockedHum then
         State.TargetConns[#State.TargetConns + 1] = State.LockedHum.Died:Connect(function()
-            if State.LockedTarget == mob then
-                -- Conferma doppia che non esista HP attributo > 0 prima di chiudere
-                local alive = getMobHealth(mob, true)
-                if not alive then
-                    TargetLockService.ExecuteTeardown("TERMINATE_DEAD", true)
-                end
+            if State.LockedTarget == mob and not getMobHealth(mob, true) then
+                State.DeadCheckStreak = State.DeadCheckStreak + 1
             end
         end)
+        local anim = State.LockedHum:FindFirstChildOfClass("Animator")
+        if anim then
+            State.TargetConns[#State.TargetConns + 1] = anim.AnimationPlayed:Connect(function()
+                local mRoot, hrp = State.LockedRoot, getRoot()
+                if mRoot and hrp and (mRoot.Position - hrp.Position).Magnitude < 32 then
+                    ThreatPredictor.RegisterBossWindup(mRoot)
+                end
+            end)
+        end
     end
 
-    State.TargetConns[#State.TargetConns + 1] = mob.Destroying:Connect(function()
-        if State.LockedTarget == mob then
-            TargetLockService.ExecuteTeardown("TERMINATE_DESPAWN", false)
+    State.TargetConns[#State.TargetConns + 1] = mob.DescendantAdded:Connect(function(desc)
+        if desc:IsA("BasePart") and desc.Name ~= "HumanoidRootPart" then
+            ThreatPredictor.OnDynamicObject(desc, "BOSS_VFX")
         end
     end)
 
-    Diag.Log("TARGET_LOCKED", State.PrimaryBaseName)
+    Diag.Log("KRAMPUS_LOCKED", mob.Name)
     return true
 end
 
-local function searchMobIn(container, myChar, myPos, filter, maxDist)
+local function searchKrampusIn(container, myChar, myPos, maxDist)
     local list = (container == workspace) and container:GetDescendants() or container:GetChildren()
-    local bestMob, bestRoot, bestDist = nil, nil, maxDist
+    local bestMob, bestRoot, bestScore = nil, nil, -1
     for _, inst in ipairs(list) do
-        if inst:IsA("Model") and inst ~= myChar and not isIgnoredEntity(inst) then
-            local aliveHp = getMobHealth(inst, filter ~= "")
+        if inst:IsA("Model") and inst ~= myChar and not isIgnoredEntity(inst) and isKrampusModel(inst) then
+            local aliveHp, hp, mhp = getMobHealth(inst, true)
             local mRoot = aliveHp and getMobRoot(inst) or nil
-            if mRoot and (filter == "" or string.find(string.lower(inst.Name), filter, 1, true)) then
+            if mRoot then
                 local dist = (myPos - mRoot.Position).Magnitude
-                if dist <= bestDist then
-                    bestMob, bestRoot, bestDist = inst, mRoot, dist
+                if dist <= maxDist then
+                    local sc = math.min(600, (mhp or hp or 0) * 0.002) + math.max(0, maxDist - dist)
+                    if sc > bestScore then
+                        bestMob, bestRoot, bestScore = inst, mRoot, sc
+                    end
                 end
             end
         end
@@ -804,9 +1647,8 @@ local function searchMobIn(container, myChar, myPos, filter, maxDist)
 end
 
 function TargetLockService.Tick()
-    if State.TeardownInProgress then return end
-    local myRoot = getRoot()
-    local myChar = getCharacter()
+    if State.TeardownInProgress or State.Hop.Active or not State.LobbyRequirementMet then return end
+    local myRoot, myChar = getRoot(), getCharacter()
     if not myRoot then return end
 
     if State.LockedTarget then
@@ -814,8 +1656,7 @@ function TargetLockService.Tick()
         if not mob.Parent or not State.LockedRoot or not State.LockedRoot.Parent then
             local reFound = mob.Parent and getMobRoot(mob) or nil
             if reFound then
-                State.LockedRoot = reFound
-                State.MissingSince = 0
+                State.LockedRoot, State.MissingSince = reFound, 0
             else
                 if State.MissingSince == 0 then
                     State.MissingSince = os.clock()
@@ -825,10 +1666,8 @@ function TargetLockService.Tick()
             end
             return
         end
-
         State.MissingSince = 0
-        local alive = getMobHealth(mob, true)
-        if not alive then
+        if not getMobHealth(mob, true) then
             State.DeadCheckStreak = State.DeadCheckStreak + 1
             if State.DeadCheckStreak >= Cfg.DemonDeadChecksRequired then
                 TargetLockService.ExecuteTeardown("TERMINATE_DEAD", true)
@@ -839,15 +1678,16 @@ function TargetLockService.Tick()
         return
     end
 
-    local filter = string.lower(State.PrimaryBaseName)
+    local now = os.clock()
     local myPos = myRoot.Position
     local foundMob, foundRoot = nil, nil
 
     if State.MobFolder and State.MobFolder.Parent and State.MobFolder ~= workspace then
-        foundMob, foundRoot = searchMobIn(State.MobFolder, myChar, myPos, filter, Cfg.MaxSearchDistance)
+        foundMob, foundRoot = searchKrampusIn(State.MobFolder, myChar, myPos, Cfg.MaxSearchDistance)
     end
-    if not foundMob then
-        foundMob, foundRoot = searchMobIn(workspace, myChar, myPos, filter, Cfg.MaxSearchDistance)
+    if not foundMob and (now - State.LastDiscoveryAt) >= Cfg.DiscoveryFallbackInterval then
+        State.LastDiscoveryAt = now
+        foundMob, foundRoot = searchKrampusIn(workspace, myChar, myPos, Cfg.MaxSearchDistance)
         if foundMob and foundMob.Parent and foundMob.Parent ~= workspace then
             State.MobFolder = foundMob.Parent
         end
@@ -859,8 +1699,159 @@ function TargetLockService.Tick()
 end
 
 -- =====================================================================
--- [5] INPUTCONTROLLER (Zero allocazioni, Hold fluido & Sprint Toggle)
+-- [11] THREATPREDICTOR
 -- =====================================================================
+local VFX_FOLDER_HINTS = { "effect", "vfx", "fx", "projectile", "attack", "hazard", "debris", "magic", "skill" }
+
+function ThreatPredictor.ClearAll()
+    for i = 1, MAX_THREATS do
+        local slot = State.Threats[i]
+        slot.active, slot.inst, slot.root = false, nil, nil
+    end
+    State.ThreatUrgency, State.ThreatEscapeX, State.ThreatEscapeZ, State.ThreatReason = 0, 0, 0, ""
+end
+
+local function allocThreatSlot()
+    local now, oldestIdx, oldestExp = os.clock(), 1, math.huge
+    for i = 1, MAX_THREATS do
+        local s = State.Threats[i]
+        if not s.active or now > s.expiresAt or not s.inst or not s.inst.Parent then return s end
+        if s.expiresAt < oldestExp then oldestExp, oldestIdx = s.expiresAt, i end
+    end
+    return State.Threats[oldestIdx]
+end
+
+local function isLikelyHazardPart(part)
+    if not part or not part:IsA("BasePart") then return false end
+    local myChar = getCharacter()
+    if myChar and part:IsDescendantOf(myChar) then return false end
+    if part.CanCollide and part.Anchored and part.Size.Magnitude > 45 then return false end
+    local nl = string.lower(part.Name)
+    if string.find(nl, "hitbox", 1, true) or string.find(nl, "aoe", 1, true)
+        or string.find(nl, "warn", 1, true) or string.find(nl, "telegraph", 1, true)
+        or string.find(nl, "proj", 1, true) or string.find(nl, "blast", 1, true)
+        or string.find(nl, "ice", 1, true) or string.find(nl, "snow", 1, true) then
+        return true
+    end
+    if part.Material == Enum.Material.Neon or part.AssemblyLinearVelocity.Magnitude > 14 then return true end
+    local col = part.Color
+    return (col.R > 0.65 and col.G < 0.40) or (col.R > 0.55 and col.B > 0.65)
+end
+
+function ThreatPredictor.OnDynamicObject(obj, tag)
+    if not State.Alive or not State.LockedTarget then return end
+    local hrp = getRoot()
+    if not hrp then return end
+    local rootPart = obj:IsA("BasePart") and obj or (obj:IsA("Model") and (obj.PrimaryPart or obj:FindFirstChildWhichIsA("BasePart"))) or nil
+    if not rootPart or (rootPart.Position - hrp.Position).Magnitude > Cfg.ThreatScanRadius then return end
+    if tag ~= "BOSS_VFX" and not isLikelyHazardPart(rootPart) then return end
+
+    local s = allocThreatSlot()
+    local p, v = rootPart.Position, rootPart.AssemblyLinearVelocity
+    s.active, s.inst, s.root = true, obj, rootPart
+    s.lastX, s.lastY, s.lastZ = p.X, p.Y, p.Z
+    s.vx, s.vy, s.vz = v.X, v.Y, v.Z
+    s.radius = math.clamp(math.max(rootPart.Size.X, rootPart.Size.Z) * 0.55, 4.0, 22.0)
+    s.expiresAt = os.clock() + 1.8
+    s.tag = tag or "VFX"
+end
+
+function ThreatPredictor.RegisterBossWindup(mRoot)
+    local s = allocThreatSlot()
+    local p = mRoot.Position
+    s.active, s.inst, s.root = true, mRoot, mRoot
+    s.lastX, s.lastY, s.lastZ = p.X, p.Y, p.Z
+    s.vx, s.vy, s.vz = 0, 0, 0
+    s.radius = State.TargetRadius + 7.5
+    s.expiresAt = os.clock() + 0.55
+    s.tag = "BOSS_WINDUP"
+end
+
+function ThreatPredictor.BindWorkspaceWatchers()
+    for i = 1, #State.VfxWatchConns do pcall(function() State.VfxWatchConns[i]:Disconnect() end) end
+    table.clear(State.VfxWatchConns)
+    local function hookContainer(cont, tag)
+        State.VfxWatchConns[#State.VfxWatchConns + 1] = cont.ChildAdded:Connect(function(ch)
+            ThreatPredictor.OnDynamicObject(ch, tag)
+        end)
+    end
+    hookContainer(workspace, "WS_OBJ")
+    for _, child in ipairs(workspace:GetChildren()) do
+        if child:IsA("Folder") or child:IsA("Model") then
+            local nl = string.lower(child.Name)
+            for _, hint in ipairs(VFX_FOLDER_HINTS) do
+                if string.find(nl, hint, 1, true) then hookContainer(child, "VFX_FOLDER") break end
+            end
+        end
+    end
+end
+ThreatPredictor.BindWorkspaceWatchers()
+
+function ThreatPredictor.Evaluate(now, hrpPos, mRoot)
+    local interval = (State.FpsSmooth < 35) and 0.08 or 0.04
+    if (now - State.LastThreatEvalAt) < interval then return end
+    local dtEval = math.max(0.01, now - State.LastThreatEvalAt)
+    State.LastThreatEvalAt = now
+
+    local bestUrgency, escX, escZ, reason = 0, 0, 0, ""
+    if mRoot then
+        local mv = mRoot.AssemblyLinearVelocity
+        local dx, dz = hrpPos.X - mRoot.Position.X, hrpPos.Z - mRoot.Position.Z
+        local dist, mSpd = math.sqrt(dx * dx + dz * dz), math.sqrt(mv.X * mv.X + mv.Z * mv.Z)
+        if mSpd > Cfg.BossLungeSpeed and dist > 1.0 and dist < 35 then
+            if ((mv.X * dx + mv.Z * dz) / (mSpd * dist)) > 0.65 then
+                bestUrgency, escX, escZ, reason = 1, -mv.Z / mSpd, mv.X / mSpd, "BOSS_LUNGE"
+            end
+        end
+    end
+
+    for i = 1, MAX_THREATS do
+        local s = State.Threats[i]
+        if s.active then
+            if now > s.expiresAt or not s.inst or not s.inst.Parent or not s.root or not s.root.Parent then
+                s.active = false
+            else
+                local p, av = s.root.Position, s.root.AssemblyLinearVelocity
+                local vx = (av.X * av.X + av.Z * av.Z > 4) and av.X or ((p.X - s.lastX) / dtEval)
+                local vz = (av.X * av.X + av.Z * av.Z > 4) and av.Z or ((p.Z - s.lastZ) / dtEval)
+                s.lastX, s.lastY, s.lastZ = p.X, p.Y, p.Z
+                s.vx, s.vz = vx, vz
+
+                local spdSq = vx * vx + vz * vz
+                local rx, rz = hrpPos.X - p.X, hrpPos.Z - p.Z
+                local curDist = math.sqrt(rx * rx + rz * rz)
+                local dangerRad = s.radius + Cfg.ThreatImpactMargin
+
+                if spdSq > 144 then
+                    local spd = math.sqrt(spdSq)
+                    local ux, uz = vx / spd, vz / spd
+                    local projT = (rx * ux + rz * uz) / spd
+                    if projT >= -0.05 and projT <= Cfg.ThreatCpaHorizonSec then
+                        local cx, cz = p.X + vx * math.max(0, projT), p.Z + vz * math.max(0, projT)
+                        local offX, offZ = hrpPos.X - cx, hrpPos.Z - cz
+                        if math.sqrt(offX * offX + offZ * offZ) < dangerRad then
+                            bestUrgency = 1
+                            local px, pz = -uz, ux
+                            if (px * rx + pz * rz) < 0 then px, pz = -px, -pz end
+                            escX, escZ, reason = px, pz, "PROJ_CPA_" .. s.tag
+                        end
+                    end
+                elseif curDist < dangerRad then
+                    bestUrgency = 1
+                    escX, escZ = (curDist > 0.2) and (rx / curDist) or 1, (curDist > 0.2) and (rz / curDist) or 0
+                    reason = "AOE_" .. s.tag
+                end
+            end
+        end
+    end
+
+    State.ThreatUrgency, State.ThreatEscapeX, State.ThreatEscapeZ, State.ThreatReason = bestUrgency, escX, escZ, reason
+end
+
+-- =====================================================================
+-- [12] INPUTCONTROLLER & [13] CAMERATRACKER & [14] DASHCONTROLLER
+-- =====================================================================
+local InputController = {}
 local KEY_CODES = { W = Enum.KeyCode.W, A = Enum.KeyCode.A, S = Enum.KeyCode.S, D = Enum.KeyCode.D }
 local KEY_ORDER = { "W", "A", "S", "D" }
 
@@ -887,39 +1878,26 @@ function InputController.ApplyMotionXZ(vx, vz)
         InputController.ReleaseMovement()
         return
     end
-
     if Cfg.InputMode == "AnalogHold" or not VirtualInputManager then
         State.AnalogMoveVec = Vector3.new(vx, 0, vz)
         State.MoveHold = "ANALOG"
         return
     end
-
-    if UserInputService:GetFocusedTextBox() then
-        InputController.ReleaseMovement()
-        return
-    end
-
+    if UserInputService:GetFocusedTextBox() then InputController.ReleaseMovement() return end
     local cam = workspace.CurrentCamera
-    local lx, lz = 0, -1
-    local rx, rz = 1, 0
+    local lx, lz, rx, rz = 0, -1, 1, 0
     if cam then
         local cf = cam.CFrame
         local lv, rv = cf.LookVector, cf.RightVector
-        local lm = math.sqrt(lv.X * lv.X + lv.Z * lv.Z)
-        local rm = math.sqrt(rv.X * rv.X + rv.Z * rv.Z)
+        local lm, rm = math.sqrt(lv.X * lv.X + lv.Z * lv.Z), math.sqrt(rv.X * rv.X + rv.Z * rv.Z)
         if lm > 0.05 then lx, lz = lv.X / lm, lv.Z / lm end
         if rm > 0.05 then rx, rz = rv.X / rm, rv.Z / rm end
     end
-
     local ux, uz = vx / mag, vz / mag
-    local fDot = ux * lx + uz * lz
-    local rDot = ux * rx + uz * rz
-
+    local fDot, rDot = ux * lx + uz * lz, ux * rx + uz * rz
     local w = State.WantKeys
-    w.W = fDot > 0.35
-    w.S = fDot < -0.35
-    w.D = rDot > 0.35
-    w.A = rDot < -0.35
+    w.W, w.S = fDot > 0.35, fDot < -0.35
+    w.D, w.A = rDot > 0.35, rDot < -0.35
     if w.W and w.S then w.W, w.S = false, false end
     if w.A and w.D then w.A, w.D = false, false end
 
@@ -927,39 +1905,18 @@ function InputController.ApplyMotionXZ(vx, vz)
     if label == "" then label = "NONE" end
 
     local now = os.clock()
-    if label == State.MoveHold or (now - State.LastMoveEdgeAt) < Cfg.MoveKeyDebounceSec then
-        return
-    end
-    State.LastMoveEdgeAt = now
-    State.MoveHold = label
+    if label == State.MoveHold or (now - State.LastMoveEdgeAt) < Cfg.MoveKeyDebounceSec then return end
+    State.LastMoveEdgeAt, State.MoveHold = now, label
 
     local h = State.HeldKeys
-    for i = 1, 4 do
-        local k = KEY_ORDER[i]
-        if h[k] and not w[k] then
-            h[k] = false
-            sendKeyEdge(k, false)
-        end
-    end
-    for i = 1, 4 do
-        local k = KEY_ORDER[i]
-        if w[k] and not h[k] then
-            h[k] = true
-            sendKeyEdge(k, true)
-        end
-    end
+    for i = 1, 4 do local k = KEY_ORDER[i]; if h[k] and not w[k] then h[k] = false; sendKeyEdge(k, false) end end
+    for i = 1, 4 do local k = KEY_ORDER[i]; if w[k] and not h[k] then h[k] = true; sendKeyEdge(k, true) end end
 end
 
 function InputController.ReleaseMovement()
     State.AnalogMoveVec = Vector3.zero
     local h = State.HeldKeys
-    for i = 1, 4 do
-        local k = KEY_ORDER[i]
-        if h[k] then
-            h[k] = false
-            sendKeyEdge(k, false)
-        end
-    end
+    for i = 1, 4 do local k = KEY_ORDER[i]; if h[k] then h[k] = false; sendKeyEdge(k, false) end end
     if State.MoveHold ~= "NONE" then
         State.MoveHold = "NONE"
         local hum = getHumanoid()
@@ -981,27 +1938,15 @@ end
 function InputController.SetSprint(wantSprint, force)
     local now = os.clock()
     local real = readRealSprintState()
-    if real ~= nil and now > State.SprintInFlightUntil then
-        State.SprintToggle = real
-    end
-
+    if real ~= nil and now > State.SprintInFlightUntil then State.SprintToggle = real end
     if wantSprint == State.SprintToggle then
-        State.SprintDesired = wantSprint
-        State.SprintDesiredSince = 0
+        State.SprintDesired, State.SprintDesiredSince = wantSprint, 0
         return
     end
-
     if not force then
-        if State.SprintDesired ~= wantSprint then
-            State.SprintDesired = wantSprint
-            State.SprintDesiredSince = now
-            return
-        end
-        if (now - State.SprintDesiredSince) < 0.18 then return end
-        if (now - State.LastSprintChangeAt) < Cfg.SprintDebounceSec then return end
-        if now < State.SprintInFlightUntil then return end
+        if State.SprintDesired ~= wantSprint then State.SprintDesired, State.SprintDesiredSince = wantSprint, now return end
+        if (now - State.SprintDesiredSince) < 0.18 or (now - State.LastSprintChangeAt) < Cfg.SprintDebounceSec or now < State.SprintInFlightUntil then return end
     end
-
     State.LastSprintChangeAt = now
     State.SprintInFlightUntil = now + 0.60
     State.SprintToggle = wantSprint
@@ -1023,14 +1968,9 @@ end
 
 function InputController.ResetAll()
     InputController.ReleaseMovement()
-    if State.SprintToggle then
-        InputController.SetSprint(false, true)
-    end
+    if State.SprintToggle then InputController.SetSprint(false, true) end
 end
 
--- =====================================================================
--- [6] CAMERATRACKER (Preallocazione RaycastParams + Anti-Clip/Snap)
--- =====================================================================
 local camRayParams = RaycastParams.new()
 camRayParams.FilterType = Enum.RaycastFilterType.Exclude
 camRayParams.IgnoreWater = true
@@ -1043,23 +1983,19 @@ function CameraTracker.SetActive(enable)
 
     RunService:BindToRenderStep(VISUAL_LOCK_BIND, Enum.RenderPriority.Camera.Value + 1, function(rawDt)
         safeRun("CameraTracker", function()
-            if not State.Alive or not Cfg.VisualLockEnabled or not isPlayerAlive() then
+            if not State.Alive or not Cfg.VisualLockEnabled or State.Hop.Active or not isPlayerAlive() then
                 State.LockActive = false
                 return
             end
             local mob, mRoot = TargetLockService.GetLocked()
-            local cam = workspace.CurrentCamera
-            local hrp = getRoot()
+            local cam, hrp = workspace.CurrentCamera, getRoot()
             if not mob or not mRoot or not cam or not hrp then
                 State.LockActive = false
                 return
             end
-
             State.LockActive = true
-            local camPos = cam.CFrame.Position
-            local hrpPos = hrp.Position
+            local camPos, hrpPos, mPos = cam.CFrame.Position, hrp.Position, mRoot.Position
             local focusPos = Vector3.new(hrpPos.X, hrpPos.Y + 2.0, hrpPos.Z)
-            local mPos = mRoot.Position
             local aimPos = Vector3.new(mPos.X, mPos.Y + math.min(2.2, State.TargetRadius * 0.45), mPos.Z)
 
             local toAim = aimPos - camPos
@@ -1077,7 +2013,6 @@ function CameraTracker.SetActive(enable)
             local currentDir = cam.CFrame.LookVector
             local newDir = currentDir
             local dot = math.clamp(currentDir:Dot(desiredDir), -1, 1)
-
             if dot < 0.99994 then
                 local dt = math.clamp(rawDt, 0.001, 0.05)
                 local alpha = 1 - math.exp(-Cfg.VisualLockSmooth * dt)
@@ -1094,24 +2029,19 @@ function CameraTracker.SetActive(enable)
             if camOffset.Magnitude > 0.5 then
                 local ch = getCharacter()
                 if camFilterPair[1] ~= ch or camFilterPair[2] ~= mob then
-                    camFilterPair[1] = ch
-                    camFilterPair[2] = mob
+                    camFilterPair[1], camFilterPair[2] = ch, mob
                     camRayParams.FilterDescendantsInstances = camFilterPair
                 end
-                local hit = workspace:Raycast(focusPos, camOffset, camRayParams)
+                local hit = countRaycast(focusPos, camOffset, camRayParams)
                 if hit and hit.Instance and hit.Instance.CanCollide then
                     safeCamPos = hit.Position - camOffset.Unit * 0.65
                 end
             end
-
             cam.CFrame = CFrame.lookAt(safeCamPos, safeCamPos + newDir)
         end)
     end)
 end
 
--- =====================================================================
--- [7] DASHCONTROLLER (Postura-integrato, raycast clearance, zero static)
--- =====================================================================
 local steerRayParams = RaycastParams.new()
 steerRayParams.FilterType = Enum.RaycastFilterType.Exclude
 steerRayParams.IgnoreWater = true
@@ -1119,8 +2049,7 @@ local steerFilterPair = { nil, nil }
 
 local function syncSteerFilter(char, mob)
     if steerFilterPair[1] ~= char or steerFilterPair[2] ~= mob then
-        steerFilterPair[1] = char
-        steerFilterPair[2] = mob
+        steerFilterPair[1], steerFilterPair[2] = char, mob
         steerRayParams.FilterDescendantsInstances = steerFilterPair
     end
 end
@@ -1132,18 +2061,14 @@ function DashController.HasClearanceXZ(dirX, dirZ, distCheck)
     if mag < 0.1 then return false end
     syncSteerFilter(char, State.LockedTarget)
     local scale = (distCheck or Cfg.DashClearanceDist) / mag
-    local hit = workspace:Raycast(hrp.Position, Vector3.new(dirX * scale, 0, dirZ * scale), steerRayParams)
+    local hit = countRaycast(hrp.Position, Vector3.new(dirX * scale, 0, dirZ * scale), steerRayParams)
     return not (hit and hit.Instance and hit.Instance.CanCollide)
 end
 
-function DashController.CancelAll(reason)
-    State.DashQueue = 0
-    State.DashInFlightUntil = 0
-    State.DashingUntil = 0
-    State.PostDashSettleUntil = 0
-    State.DashBurstRemaining = 0
-    State.PreDashPos = nil
-    State.PreDashAt = 0
+function DashController.CancelAll()
+    State.DashQueue, State.DashInFlightUntil, State.DashingUntil = 0, 0, 0
+    State.IFrameUntil, State.PostDashSettleUntil, State.DashBurstRemaining = 0, 0, 0
+    State.PreDashPos, State.PreDashAt = nil, 0
 end
 
 function DashController.CheckRubberband(hrp)
@@ -1151,8 +2076,7 @@ function DashController.CheckRubberband(hrp)
         local elapsed = os.clock() - State.PreDashAt
         if elapsed > 0.28 and elapsed < 0.60 then
             if (hrp.Position - State.PreDashPos).Magnitude < 1.1 then
-                State.PreDashPos = nil
-                State.DashingUntil = 0
+                State.PreDashPos, State.DashingUntil = nil, 0
             else
                 State.PreDashPos = nil
             end
@@ -1162,22 +2086,30 @@ function DashController.CheckRubberband(hrp)
     end
 end
 
-function DashController.TriggerContextual(staticKey, dirX, dirZ)
+function DashController.Trigger(staticKey, dirX, dirZ, isEmergency)
     local now = os.clock()
-    if not State.Alive or State.TeardownInProgress or not isPlayerAlive() then return false end
+    if not State.Alive or State.TeardownInProgress or State.Hop.Active or not isPlayerAlive() then return false end
     if not TargetLockService.IsLockedValid() then return false end
-    if now < State.DashInFlightUntil or now < State.RecoverUntil or now < State.PostDashSettleUntil then return false end
-    if State.InertiaMag < 0.24 then return false end -- mai partenze secche da fermo
-    if State.UI.StaminaRatio < Cfg.MinStaminaForDash then return false end
+    if now < State.DashInFlightUntil or (now - State.LastDashAt) < Cfg.DashCooldownSec then return false end
+
+    -- Soglia riserva Stamina 40%: dash non critici trattenuti sotto il 40%
+    local minStam = isEmergency and Cfg.MinStaminaCriticalDash or Cfg.StaminaReserveThreshold
+    if State.UI.StaminaRatio < minStam then return false end
+
+    if not isEmergency then
+        if now < State.RecoverUntil or now < State.PostDashSettleUntil or now < State.IFrameUntil then return false end
+        if State.InertiaMag < 0.22 then return false end
+    end
     if not DashController.HasClearanceXZ(dirX, dirZ, Cfg.DashClearanceDist) then return false end
 
     local hrp = getRoot()
     State.DashInFlightUntil = now + Cfg.DashInFlightTimeout
+    State.LastDashAt = now
     State.DashQueue = State.DashQueue + 1
     State.DashingUntil = now + 0.19
+    State.IFrameUntil = now + Cfg.DashIFrameSec
     State.PostDashSettleUntil = now + randRange(0.24, 0.38)
-    State.PreDashPos = hrp and hrp.Position or nil
-    State.PreDashAt = now
+    State.PreDashPos, State.PreDashAt = hrp and hrp.Position or nil, now
 
     NetTransport.InvokeStaticAsync("Dodge_RF", staticKey, function()
         State.DashInFlightUntil = 0
@@ -1186,37 +2118,41 @@ function DashController.TriggerContextual(staticKey, dirX, dirZ)
     return true
 end
 
+function DashController.ChooseBestDodgeKey(escX, escZ)
+    local fx, fz = State.TorsoX, State.TorsoZ
+    local rx, rz = -fz, fx
+    local dF, dR = escX * fx + escZ * fz, escX * rx + escZ * rz
+    if math.abs(dF) >= math.abs(dR) then
+        return (dF >= 0) and "DodgeW" or "DodgeS"
+    else
+        return (dR >= 0) and "DodgeD" or "DodgeA"
+    end
+end
+
 -- =====================================================================
--- [8] LOCOMOTIONENGINE (CURVE MULTI-STRATO, INERZIA, SGUARDO, WHISKERS)
+-- [15] LOCOMOTIONENGINE (COMBATTIMENTO + NAVIGAZIONE WAYPOINT)
 -- =====================================================================
 local LocomotionEngine = {}
 
--- Funzione riscritta 1: SampleOrganicArc (Spline / Noise multi-ottava + Intenti asimmetrici)
 function LocomotionEngine.SampleOrganicArc(now, flatDist, orbitMin, orbitMax)
     if now >= State.IntentUntil then
         local r = math.random()
         if flatDist > orbitMax + 3.0 then
-            State.CombatIntent = "APPROACH_ARC"
-            State.IntentUntil = now + randRange(0.8, 1.5)
-        elseif r < 0.48 then
-            State.CombatIntent = "PRESSURE"
-            State.IntentUntil = now + randRange(1.4, 2.6)
+            State.CombatIntent, State.IntentUntil = "APPROACH_ARC", now + randRange(0.8, 1.4)
+        elseif r < 0.45 then
+            State.CombatIntent, State.IntentUntil = "PRESSURE", now + randRange(1.3, 2.5)
         elseif r < 0.76 then
-            State.CombatIntent = "FLANK_SWEEP"
-            State.IntentUntil = now + randRange(1.2, 2.2)
+            State.CombatIntent, State.IntentUntil = "FLANK_SWEEP", now + randRange(1.2, 2.2)
         else
-            State.CombatIntent = "FEINT_SPACE"
-            State.IntentUntil = now + randRange(0.55, 1.05)
+            State.CombatIntent, State.IntentUntil = "FEINT_SPACE", now + randRange(0.55, 1.05)
         end
     elseif flatDist > orbitMax + 3.5 then
         State.CombatIntent = "APPROACH_ARC"
     elseif State.CombatIntent == "APPROACH_ARC" and flatDist <= orbitMax + 1.5 then
-        State.CombatIntent = "PRESSURE"
-        State.IntentUntil = now + randRange(1.2, 2.2)
+        State.CombatIntent, State.IntentUntil = "PRESSURE", now + randRange(1.2, 2.1)
     end
 
     local t = now + State.NoiseSeed
-    -- 2 ottave di Perlin noise per traiettorie fluide mai ripetitive
     local nOct1 = math.noise(t * 0.38, 1.7, 0.3)
     local nOct2 = math.noise(t * 0.94, 5.1, 1.1) * 0.35
     local nSpd  = math.noise(t * 0.52, 8.3, 0.7)
@@ -1226,41 +2162,37 @@ function LocomotionEngine.SampleOrganicArc(now, flatDist, orbitMin, orbitMax)
     local span = (orbitMax - orbitMin) * 0.5
     local intentBias = 0
     if State.CombatIntent == "PRESSURE" then
-        intentBias = -0.75
+        intentBias = (State.CombatPhase == "AXE_WINDOW") and -0.95 or -0.55
     elseif State.CombatIntent == "FEINT_SPACE" then
-        intentBias = 0.95
+        intentBias = 1.05
     end
-
-    local desiredRadius = math.clamp(midRad + (nOct1 + nOct2) * span + intentBias, orbitMin - 0.3, orbitMax + 1.2)
+    local desiredRadius = math.clamp(midRad + (nOct1 + nOct2) * span + intentBias, orbitMin - 0.2, orbitMax + 1.4)
     local cadenceSpeed = math.clamp(0.84 + nSpd * 0.38, 0.56, 1.0)
     return desiredRadius, cadenceSpeed, nArc
 end
 
--- Funzione riscritta 2: ApplyWhiskerSlide (Throttled 3-ray + scivolamento tangenziale)
 function LocomotionEngine.ApplyWhiskerSlide(now, hrp, char, wantX, wantZ)
     local wantMag = math.sqrt(wantX * wantX + wantZ * wantZ)
     if wantMag < 0.05 then
-        State.AvoidX, State.AvoidZ = 0, 0
-        State.Avoiding = false
+        State.AvoidX, State.AvoidZ, State.Avoiding = 0, 0, false
         return wantX, wantZ
     end
-
+    local interval = (State.FpsSmooth < 35) and Cfg.WhiskerIntervalLowFps or Cfg.WhiskerIntervalNormal
     if now >= State.NextWhiskerAt then
-        State.NextWhiskerAt = now + Cfg.WhiskerIntervalSec
+        State.NextWhiskerAt = now + interval
         syncSteerFilter(char, State.LockedTarget)
 
         local ux, uz = wantX / wantMag, wantZ / wantMag
         local origin = hrp.Position + Vector3.new(0, 0.45, 0)
         local rLen = Cfg.WhiskerRange
 
-        local hitF = workspace:Raycast(origin, Vector3.new(ux * rLen, 0, uz * rLen), steerRayParams)
+        local hitF = countRaycast(origin, Vector3.new(ux * rLen, 0, uz * rLen), steerRayParams)
         if hitF and hitF.Instance and hitF.Instance.CanCollide then
-            local c32, s32 = 0.848, 0.530 -- cos(32°), sin(32°)
+            local c32, s32 = 0.848, 0.530
             local lx, lz = ux * c32 - uz * s32, ux * s32 + uz * c32
             local rx, rz = ux * c32 + uz * s32, -ux * s32 + uz * c32
-
-            local hitL = workspace:Raycast(origin, Vector3.new(lx * (rLen * 1.15), 0, lz * (rLen * 1.15)), steerRayParams)
-            local hitR = workspace:Raycast(origin, Vector3.new(rx * (rLen * 1.15), 0, rz * (rLen * 1.15)), steerRayParams)
+            local hitL = countRaycast(origin, Vector3.new(lx * (rLen * 1.15), 0, lz * (rLen * 1.15)), steerRayParams)
+            local hitR = countRaycast(origin, Vector3.new(rx * (rLen * 1.15), 0, rz * (rLen * 1.15)), steerRayParams)
             local dL = (hitL and hitL.Instance and hitL.Instance.CanCollide) and hitL.Distance or (rLen * 1.2)
             local dR = (hitR and hitR.Instance and hitR.Instance.CanCollide) and hitR.Distance or (rLen * 1.2)
 
@@ -1274,77 +2206,56 @@ function LocomotionEngine.ApplyWhiskerSlide(now, hrp, char, wantX, wantZ)
                 local tm = math.sqrt(tx * tx + tz * tz)
                 if tm > 0.15 then
                     tx, tz = tx / tm, tz / tm
-                    sx = tx * 0.65 + sx * 0.35
-                    sz = tz * 0.65 + sz * 0.35
+                    sx, sz = tx * 0.65 + sx * 0.35, tz * 0.65 + sz * 0.35
                     local sm = math.sqrt(sx * sx + sz * sz)
                     if sm > 0.01 then sx, sz = sx / sm, sz / sm end
                 end
             end
-            State.AvoidX, State.AvoidZ = sx, sz
-            State.Avoiding = true
+            State.AvoidX, State.AvoidZ, State.Avoiding = sx, sz, true
         else
-            State.AvoidX, State.AvoidZ = 0, 0
-            State.Avoiding = false
+            State.AvoidX, State.AvoidZ, State.Avoiding = 0, 0, false
         end
     end
 
     if State.Avoiding then
-        local bx = wantX * 0.25 + State.AvoidX * (wantMag * 0.75)
-        local bz = wantZ * 0.25 + State.AvoidZ * (wantMag * 0.75)
-        return bx, bz
+        return wantX * 0.25 + State.AvoidX * (wantMag * 0.75), wantZ * 0.25 + State.AvoidZ * (wantMag * 0.75)
     end
     return wantX, wantZ
 end
 
--- Funzione riscritta 3: IntegrateVelocity (Rampa non lineare, frenata con anticipo, overshoot minimo)
 function LocomotionEngine.IntegrateVelocity(dt, targetX, targetZ)
     local curMag = math.sqrt(State.VelX * State.VelX + State.VelZ * State.VelZ)
     local tgtMag = math.sqrt(targetX * targetX + targetZ * targetZ)
-
     local dotDir = 1
     if curMag > 0.08 and tgtMag > 0.08 then
         dotDir = (State.VelX * targetX + State.VelZ * targetZ) / (curMag * tgtMag)
     end
-
     local isBraking = (tgtMag < curMag - 0.12) or (dotDir < 0.25)
     local baseRate = isBraking and Cfg.BrakeRate or Cfg.AccelRate
-    -- Rampa non lineare: partenza morbida da fermo (weight transfer), piu' reattiva a regime
     local rampFactor = isBraking and 1.0 or (0.55 + 0.45 * math.min(1, curMag))
     local alpha = math.min(1, baseRate * rampFactor * dt)
 
     State.VelX = State.VelX + (targetX - State.VelX) * alpha
     State.VelZ = State.VelZ + (targetZ - State.VelZ) * alpha
-
-    -- Overshoot minimo residuo durante inversione morbida
-    if State.OvershootDecay > 0.001 then
-        State.OvershootDecay = State.OvershootDecay * math.exp(-7.5 * dt)
-    else
-        State.OvershootDecay = 0
-    end
-
+    if State.OvershootDecay > 0.001 then State.OvershootDecay = State.OvershootDecay * math.exp(-7.5 * dt) else State.OvershootDecay = 0 end
     State.InertiaMag = math.sqrt(State.VelX * State.VelX + State.VelZ * State.VelZ)
 end
 
--- Funzione riscritta 4: UpdatePostureHeading (Allineamento ritardato tra sguardo, busto e traiettoria)
-function LocomotionEngine.UpdatePostureHeading(dt, hrp, hum, toBossX, toBossZ, flatDist, orbitMax)
+function LocomotionEngine.UpdatePostureHeading(dt, hrp, hum, toX, toZ, flatDist, orbitMax)
     hum.AutoRotate = false
-    -- Sguardo segue fluidamente il bersaglio
     local gAlpha = 1 - math.exp(-13.0 * dt)
-    State.GazeX = State.GazeX + (toBossX - State.GazeX) * gAlpha
-    State.GazeZ = State.GazeZ + (toBossZ - State.GazeZ) * gAlpha
+    State.GazeX = State.GazeX + (toX - State.GazeX) * gAlpha
+    State.GazeZ = State.GazeZ + (toZ - State.GazeZ) * gAlpha
     local gm = math.sqrt(State.GazeX * State.GazeX + State.GazeZ * State.GazeZ)
     if gm > 0.01 then State.GazeX, State.GazeZ = State.GazeX / gm, State.GazeZ / gm end
 
-    -- Busto fonde traiettoria e sguardo con leggero ritardo organico
     local wantTX, wantTZ = State.GazeX, State.GazeZ
     if flatDist > orbitMax + 4.0 and State.InertiaMag > 0.25 then
         local vx, vz = State.VelX / State.InertiaMag, State.VelZ / State.InertiaMag
-        wantTX = vx * 0.65 + State.GazeX * 0.35
-        wantTZ = vz * 0.65 + State.GazeZ * 0.35
+        wantTX, wantTZ = vx * 0.65 + State.GazeX * 0.35, vz * 0.65 + State.GazeZ * 0.35
     elseif State.InertiaMag > 0.20 then
         local vx, vz = State.VelX / State.InertiaMag, State.VelZ / State.InertiaMag
-        wantTX = State.GazeX * 0.84 + vx * 0.16
-        wantTZ = State.GazeZ * 0.84 + vz * 0.16
+        wantTX, wantTZ = State.GazeX * 0.84 + vx * 0.16, State.GazeZ * 0.84 + vz * 0.16
     end
     local tm = math.sqrt(wantTX * wantTX + wantTZ * wantTZ)
     if tm > 0.01 then wantTX, wantTZ = wantTX / tm, wantTZ / tm end
@@ -1360,69 +2271,13 @@ function LocomotionEngine.UpdatePostureHeading(dt, hrp, hum, toBossX, toBossZ, f
     hrp.CFrame = CFrame.lookAt(p, Vector3.new(p.X + State.TorsoX, p.Y, p.Z + State.TorsoZ))
 end
 
--- Funzione riscritta 5: HandleKnockbackAndCadence (Recovery graduale + respiri/finte)
-function LocomotionEngine.HandleKnockbackAndCadence(now, dt, hrp, mobDist, orbitMin, orbitMax)
-    local vel = hrp.AssemblyLinearVelocity
-    local totalVel = vel.Magnitude
-    if totalVel > Cfg.KnockbackVelThreshold or (mobDist - State.LastDist > 6.5 and mobDist > orbitMax + 3) then
-        State.RecoverUntil = now + 0.30
-        State.RecoverScale = 0.22
-        State.VelX = State.VelX * 0.30
-        State.VelZ = State.VelZ * 0.30
-    end
-    State.LastDist = mobDist
+-- Navigazione naturale verso un waypoint (usata sia per gli alberi di Krampus sia per il Beacon)
+function LocomotionEngine.NavigateToPoint(now, dt, hrp, hum, char, goalPos, stopRadius, useSprint)
+    local pPos = hrp.Position
+    local dx, dz = goalPos.X - pPos.X, goalPos.Z - pPos.Z
+    local flatDist = math.sqrt(dx * dx + dz * dz)
 
-    if now < State.RecoverUntil then
-        State.RecoverScale = math.min(1.0, State.RecoverScale + dt * 2.6)
-    else
-        State.RecoverScale = math.min(1.0, State.RecoverScale + dt * 4.0)
-    end
-
-    -- Anticipo cambio lato: prima entra in PREPARE_SHIFT (frenata anticipata), poi inverte OrbitSign
-    if now >= State.NextShiftAt and now >= State.RecoverUntil then
-        State.NextShiftAt = now + randRange(2.4, 4.8)
-        if math.random() < 0.58 then
-            State.PrepareShiftUntil = now + randRange(0.10, 0.16)
-            State.BrakeUntil = now + randRange(0.22, 0.36)
-            State.TargetOrbitSign = -State.TargetOrbitSign
-            State.OvershootDecay = 0.12
-        end
-    end
-
-    if now >= State.PrepareShiftUntil then
-        State.OrbitSign = State.OrbitSign + (State.TargetOrbitSign - State.OrbitSign) * math.min(1, 5.0 * dt)
-    end
-
-    if now >= State.NextBreatherAt then
-        State.NextBreatherAt = now + randRange(3.4, 6.2)
-        if mobDist >= orbitMin and mobDist <= orbitMax + 1.0 and now >= State.RecoverUntil then
-            State.BreatherUntil = now + randRange(0.12, 0.22)
-        end
-    end
-end
-
-function LocomotionEngine.Step(rawDt)
-    local dt = math.clamp(rawDt, 0.001, 0.05)
-    State.LastDt = dt
-    State.FpsSmooth = State.FpsSmooth * 0.9 + (1 / math.max(rawDt, 0.001)) * 0.1
-
-    if not isPlayerAlive() then
-        State.MovePhase = "IDLE"
-        State.VelX, State.VelZ = 0, 0
-        State.InertiaMag, State.ActualSpeed = 0, 0
-        InputController.ResetAll()
-        return
-    end
-
-    local hum = getHumanoid()
-    local hrp = getRoot()
-    local char = getCharacter()
-    local hVel = hrp.AssemblyLinearVelocity
-    State.ActualSpeed = math.sqrt(hVel.X * hVel.X + hVel.Z * hVel.Z)
-
-    local mob, mRoot, mobDist = TargetLockService.GetLocked()
-    if not mob or not mRoot then
-        State.MovePhase = "IDLE"
+    if flatDist <= stopRadius then
         LocomotionEngine.IntegrateVelocity(dt, 0, 0)
         if State.InertiaMag < 0.05 then
             State.VelX, State.VelZ = 0, 0
@@ -1432,10 +2287,87 @@ function LocomotionEngine.Step(rawDt)
             InputController.ApplyMotionXZ(State.VelX, State.VelZ)
         end
         InputController.SetSprint(false, false)
+        return true, flatDist
+    end
+
+    local ux, uz = dx / flatDist, dz / flatDist
+    InputController.SetSprint(useSprint and flatDist > stopRadius + 6.0, false)
+
+    local steerX, steerZ = LocomotionEngine.ApplyWhiskerSlide(now, hrp, char, ux, uz)
+    LocomotionEngine.IntegrateVelocity(dt, steerX, steerZ)
+    InputController.ApplyMotionXZ(State.VelX, State.VelZ)
+    LocomotionEngine.UpdatePostureHeading(dt, hrp, hum, ux, uz, flatDist, 0)
+
+    if State.InertiaMag > 0.25 and State.ActualSpeed < 1.8 then
+        State.StuckTimer = State.StuckTimer + dt
+        if State.StuckTimer > 0.42 then
+            State.StuckTimer = 0
+            hum.Jump = true
+        end
+    else
+        State.StuckTimer = 0
+    end
+    return false, flatDist
+end
+
+function LocomotionEngine.Step(rawDt)
+    local t0 = os.clock()
+    local dt = math.clamp(rawDt, 0.001, 0.05)
+    State.LastDt = dt
+    State.FpsSmooth = State.FpsSmooth * 0.9 + (1 / math.max(rawDt, 0.001)) * 0.1
+
+    if not isPlayerAlive() then
+        State.MovePhase = "IDLE"
+        State.VelX, State.VelZ, State.InertiaMag, State.ActualSpeed = 0, 0, 0, 0
+        InputController.ResetAll()
+        State.StepCostMs = (os.clock() - t0) * 1000
+        return
+    end
+
+    -- Se e' in corso il Server Hop, la locomozione lascia il controllo alla BeaconHopMachine
+    if State.Hop.Active then
+        State.StepCostMs = (os.clock() - t0) * 1000
+        return
+    end
+
+    local hum, hrp, char = getHumanoid(), getRoot(), getCharacter()
+    local hVel = hrp.AssemblyLinearVelocity
+    State.ActualSpeed = math.sqrt(hVel.X * hVel.X + hVel.Z * hVel.Z)
+
+    if not State.LobbyRequirementMet then
+        State.MovePhase = "LOBBY_CHECK"
+        InputController.ReleaseMovement()
+        InputController.SetSprint(false, false)
+        State.StepCostMs = (os.clock() - t0) * 1000
         return
     end
 
     local now = os.clock()
+    local mob, mRoot, mobDist = TargetLockService.GetLocked()
+
+    -- Se Krampus non e' vivo: raggiungi "Alberi vicino a Krampus" e attendi li'
+    if not mob or not mRoot then
+        local treesWp = WaypointStore.GetVector("KrampusTrees")
+        if treesWp then
+            local arrived = LocomotionEngine.NavigateToPoint(now, dt, hrp, hum, char, treesWp, 5.5, true)
+            State.MovePhase = arrived and "WAIT_TREES" or "TO_KRAMPUS_TREES"
+        else
+            State.MovePhase = "WAIT_KRAMPUS"
+            LocomotionEngine.IntegrateVelocity(dt, 0, 0)
+            if State.InertiaMag < 0.05 then
+                State.VelX, State.VelZ = 0, 0
+                InputController.ReleaseMovement()
+                hum.AutoRotate = true
+            else
+                InputController.ApplyMotionXZ(State.VelX, State.VelZ)
+            end
+            InputController.SetSprint(false, false)
+        end
+        State.StepCostMs = (os.clock() - t0) * 1000
+        return
+    end
+
+    -- Krampus vivo & agganciato: locomozione ultra-umana + schivata predittiva
     DashController.CheckRubberband(hrp)
 
     local pPos, mPos = hrp.Position, mRoot.Position
@@ -1448,20 +2380,49 @@ function LocomotionEngine.Step(rawDt)
     local orbitMin = State.TargetRadius + Cfg.MinOrbitPad
     local orbitMax = State.TargetRadius + Cfg.MaxOrbitPad
 
-    LocomotionEngine.HandleKnockbackAndCadence(now, dt, hrp, mobDist, orbitMin, orbitMax)
-    local desiredRad, cadenceSpeed, nArc = LocomotionEngine.SampleOrganicArc(now, flatDist, orbitMin, orbitMax)
+    ThreatPredictor.Evaluate(now, pPos, mRoot)
 
-    if mobDist > orbitMax + Cfg.SprintEnableDistPad then
+    if hVel.Magnitude > Cfg.KnockbackVelThreshold or (mobDist - State.LastDist > 6.5 and mobDist > orbitMax + 3) then
+        State.RecoverUntil = now + 0.30
+        State.RecoverScale = 0.22
+        State.VelX, State.VelZ = State.VelX * 0.30, State.VelZ * 0.30
+    end
+    State.LastDist = mobDist
+    State.RecoverScale = math.min(1.0, State.RecoverScale + dt * ((now < State.RecoverUntil) and 2.6 or 4.0))
+
+    if now >= State.NextShiftAt and now >= State.RecoverUntil then
+        State.NextShiftAt = now + randRange(2.4, 4.8)
+        if math.random() < 0.58 then
+            State.PrepareShiftUntil = now + randRange(0.10, 0.16)
+            State.BrakeUntil = now + randRange(0.22, 0.34)
+            State.TargetOrbitSign = -State.TargetOrbitSign
+            State.OvershootDecay = 0.12
+        end
+    end
+    if now >= State.PrepareShiftUntil then
+        State.OrbitSign = State.OrbitSign + (State.TargetOrbitSign - State.OrbitSign) * math.min(1, 5.0 * dt)
+    end
+    if now >= State.NextBreatherAt then
+        State.NextBreatherAt = now + randRange(3.4, 6.2)
+        if mobDist >= orbitMin and mobDist <= orbitMax + 1.0 and now >= State.RecoverUntil and State.ThreatUrgency == 0 then
+            State.BreatherUntil = now + randRange(0.12, 0.22)
+        end
+    end
+
+    local desiredRad, cadenceSpeed, nArc = LocomotionEngine.SampleOrganicArc(now, flatDist, orbitMin, orbitMax)
+    if mobDist > orbitMax + Cfg.SprintEnableDistPad or State.ThreatUrgency > 0 then
         InputController.SetSprint(true, false)
     elseif mobDist < orbitMax + Cfg.SprintDisableDistPad then
         InputController.SetSprint(false, false)
     end
 
     local wantX, wantZ = 0, 0
-    if now < State.RecoverUntil then
+    if State.ThreatUrgency > 0 then
+        State.MovePhase = "EVADE_PREDICT"
+        wantX, wantZ = State.ThreatEscapeX, State.ThreatEscapeZ
+    elseif now < State.RecoverUntil then
         State.MovePhase = "KNOCKBACK_RECOVER"
-        wantX = toBossX * (0.45 * State.RecoverScale)
-        wantZ = toBossZ * (0.45 * State.RecoverScale)
+        wantX, wantZ = toBossX * (0.45 * State.RecoverScale), toBossZ * (0.45 * State.RecoverScale)
     elseif mobDist > orbitMax + 2.6 then
         State.MovePhase = "APPROACH"
         local arcBias = State.OrbitSign * 0.20 + nArc * 0.26
@@ -1470,8 +2431,7 @@ function LocomotionEngine.Step(rawDt)
         if am > 0.01 then wantX, wantZ = (ax / am) * State.RecoverScale, (az / am) * State.RecoverScale end
     elseif now < State.BrakeUntil then
         State.MovePhase = "BRAKE_SHIFT"
-        local bx = tanX * State.OrbitSign + toBossX * 0.15
-        local bz = tanZ * State.OrbitSign + toBossZ * 0.15
+        local bx, bz = tanX * State.OrbitSign + toBossX * 0.15, tanZ * State.OrbitSign + toBossZ * 0.15
         local bm = math.sqrt(bx * bx + bz * bz)
         if bm > 0.01 then wantX, wantZ = (bx / bm) * 0.18, (bz / bm) * 0.18 end
     elseif now < State.BreatherUntil then
@@ -1480,8 +2440,7 @@ function LocomotionEngine.Step(rawDt)
     else
         State.MovePhase = "ORBIT_FLOW"
         local radialGain = math.clamp((flatDist - desiredRad) / 2.2, -0.85, 0.85)
-        local ox = tanX * State.OrbitSign + toBossX * radialGain
-        local oz = tanZ * State.OrbitSign + toBossZ * radialGain
+        local ox, oz = tanX * State.OrbitSign + toBossX * radialGain, tanZ * State.OrbitSign + toBossZ * radialGain
         local om = math.sqrt(ox * ox + oz * oz)
         if om > 0.01 then
             local spd = cadenceSpeed * State.RecoverScale
@@ -1490,7 +2449,7 @@ function LocomotionEngine.Step(rawDt)
     end
 
     local steerX, steerZ = LocomotionEngine.ApplyWhiskerSlide(now, hrp, char, wantX, wantZ)
-    if State.Avoiding and State.MovePhase ~= "KNOCKBACK_RECOVER" then
+    if State.Avoiding and State.ThreatUrgency == 0 and State.MovePhase ~= "KNOCKBACK_RECOVER" then
         State.MovePhase = "OBSTACLE_AVOID"
     end
 
@@ -1498,33 +2457,35 @@ function LocomotionEngine.Step(rawDt)
     InputController.ApplyMotionXZ(State.VelX, State.VelZ)
     LocomotionEngine.UpdatePostureHeading(dt, hrp, hum, toBossX, toBossZ, flatDist, orbitMax)
 
-    -- Dash contestuali integrati nella postura
-    local alignedDot = State.TorsoX * toBossX + State.TorsoZ * toBossZ
-    if alignedDot > 0.72 and State.MovePhase ~= "BRAKE_SHIFT" and State.MovePhase ~= "KNOCKBACK_RECOVER" then
-        if mobDist > orbitMax + 3.6 then
-            if now >= State.NextApproachDash then
-                if DashController.TriggerContextual("DodgeW", toBossX, toBossZ) then
+    if State.ThreatUrgency > 0 then
+        local dodgeKey = DashController.ChooseBestDodgeKey(steerX, steerZ)
+        DashController.Trigger(dodgeKey, steerX, steerZ, true)
+    else
+        local alignedDot = State.TorsoX * toBossX + State.TorsoZ * toBossZ
+        if alignedDot > 0.72 and State.MovePhase ~= "BRAKE_SHIFT" and State.MovePhase ~= "KNOCKBACK_RECOVER" then
+            if mobDist > orbitMax + 3.6 and now >= State.NextApproachDash then
+                if DashController.Trigger("DodgeW", toBossX, toBossZ, false) then
                     State.NextApproachDash = now + randRange(Cfg.ApproachDashMin, Cfg.ApproachDashMax)
                 end
-            end
-        elseif Cfg.CombatDashEnabled and (now >= State.NextCombatDash or State.DashBurstRemaining > 0) then
-            local sideSign = (State.OrbitSign >= 0) and 1 or -1
-            local lx, lz = tanX * sideSign, tanZ * sideSign
-            if not DashController.HasClearanceXZ(lx, lz, Cfg.DashClearanceDist) then
-                sideSign = -sideSign
-                lx, lz = -lx, -lz
-                State.TargetOrbitSign = sideSign
-            end
-            local staticKey = (sideSign > 0) and "DodgeD" or "DodgeA"
-            if DashController.TriggerContextual(staticKey, lx, lz) then
-                if State.DashBurstRemaining > 0 then
-                    State.DashBurstRemaining = State.DashBurstRemaining - 1
-                    State.NextCombatDash = now + randRange(0.30, 0.42)
-                elseif math.random() < Cfg.DashBurstChance then
-                    State.DashBurstRemaining = 1
-                    State.NextCombatDash = now + randRange(0.30, 0.42)
-                else
-                    State.NextCombatDash = now + randRange(Cfg.CombatDashMin, Cfg.CombatDashMax)
+            elseif Cfg.CombatDashEnabled and (now >= State.NextCombatDash or State.DashBurstRemaining > 0) then
+                local sideSign = (State.OrbitSign >= 0) and 1 or -1
+                local lx, lz = tanX * sideSign, tanZ * sideSign
+                if not DashController.HasClearanceXZ(lx, lz, Cfg.DashClearanceDist) then
+                    sideSign = -sideSign
+                    lx, lz = -lx, -lz
+                    State.TargetOrbitSign = sideSign
+                end
+                local staticKey = (sideSign > 0) and "DodgeD" or "DodgeA"
+                if DashController.Trigger(staticKey, lx, lz, false) then
+                    if State.DashBurstRemaining > 0 then
+                        State.DashBurstRemaining = State.DashBurstRemaining - 1
+                        State.NextCombatDash = now + randRange(0.30, 0.42)
+                    elseif math.random() < Cfg.DashBurstChance then
+                        State.DashBurstRemaining = 1
+                        State.NextCombatDash = now + randRange(0.30, 0.42)
+                    else
+                        State.NextCombatDash = now + randRange(Cfg.CombatDashMin, Cfg.CombatDashMax)
+                    end
                 end
             end
         end
@@ -1537,212 +2498,445 @@ function LocomotionEngine.Step(rawDt)
             hum.Jump = true
             State.TargetOrbitSign = -State.TargetOrbitSign
             local evSign = State.TargetOrbitSign
-            DashController.TriggerContextual(evSign > 0 and "DodgeD" or "DodgeA", tanX * evSign, tanZ * evSign)
+            DashController.Trigger(evSign > 0 and "DodgeD" or "DodgeA", tanX * evSign, tanZ * evSign, true)
         end
     else
         State.StuckTimer = 0
     end
+
+    State.StepCostMs = (os.clock() - t0) * 1000
 end
 
 -- =====================================================================
--- [9] UI READER (ZERO ALLOCAZIONI IN CALDO + THROTTLED)
+-- [16] BEACONHOPMACHINE (SERVER HOP DETERMINISTICO & ANTI-FAIL)
 -- =====================================================================
-local UIReader = {}
+local BeaconHopMachine = {}
 
-local function isGuiVisible(gui)
-    local node = gui
-    while node and not node:IsA("LayerCollector") do
-        if node:IsA("GuiObject") and not node.Visible then return false end
-        node = node.Parent
+local function clickGuiObject(btn)
+    if not btn then return false end
+    local fired = false
+    if type(firesignal) == "function" then
+        for _, sigName in ipairs({ "MouseButton1Click", "Activated", "MouseButton1Down", "MouseButton1Up" }) do
+            local ok = pcall(function()
+                local sig = btn[sigName]
+                if sig then firesignal(sig) end
+            end)
+            if ok then fired = true end
+        end
     end
-    return node ~= nil and node.Enabled
+
+    if VirtualInputManager and btn:IsA("GuiObject") then
+        local layer = btn:FindFirstAncestorWhichIsA("ScreenGui")
+        local inset = GuiService:GetGuiInset()
+        local offX = (layer and not layer.IgnoreGuiInset) and inset.X or 0
+        local offY = (layer and not layer.IgnoreGuiInset) and inset.Y or 0
+        local cx = btn.AbsolutePosition.X + btn.AbsoluteSize.X * 0.5 + offX
+        local cy = btn.AbsolutePosition.Y + btn.AbsoluteSize.Y * 0.5 + offY
+        pcall(function()
+            VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, true, game, 0)
+            task.wait(0.05)
+            VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, false, game, 0)
+        end)
+        fired = true
+    end
+    return fired
 end
 
-local function findSlotAncestor(lbl, container)
-    local node = lbl.Parent
-    while node and node ~= container and node:IsA("GuiObject") do
-        if node.Parent == container then return node end
-        node = node.Parent
+local function findClickableAncestor(inst)
+    local cur = inst
+    while cur do
+        if cur:IsA("GuiButton") then return cur end
+        cur = cur.Parent
     end
-    return lbl.Parent
+    return inst
 end
 
-local WANTED_KEYS = { ["1"] = true, ["2"] = true, ["3"] = true, ["4"] = true, ["B"] = true }
-local SLOT_ORDER  = { "1", "2", "3", "4", "B" }
-
-function UIReader.Discover()
+local function findGuiByText(textSub, onlyVisible)
     local pg = LocalPlayer:FindFirstChild("PlayerGui")
-    local cam = workspace.CurrentCamera
-    if not pg or not cam then return end
-    local vp = cam.ViewportSize
-    local ui = State.UI
+    if not pg then return nil end
+    local needle = string.lower(textSub)
+    for _, inst in ipairs(pg:GetDescendants()) do
+        if (inst:IsA("TextLabel") or inst:IsA("TextButton")) and (not onlyVisible or isGuiVisible(inst)) then
+            if string.find(string.lower(inst.Text or ""), needle, 1, true) then
+                return findClickableAncestor(inst), inst
+            end
+        end
+    end
+    return nil
+end
 
-    if not (ui.Slots["2"] and ui.Slots["2"].frame.Parent and ui.Slots["3"] and ui.Slots["3"].frame.Parent) then
-        local buckets = ui.KeyBuckets
-        table.clear(buckets)
+local function activateBeaconPromptOrGui(beaconVec)
+    local hrp = getRoot()
+    local refPos = beaconVec or (hrp and hrp.Position)
+    if not refPos then return false end
 
-        for _, inst in ipairs(pg:GetDescendants()) do
-            if inst:IsA("TextLabel") and isGuiVisible(inst) then
-                local txt = string.upper(trim(inst.Text))
-                if WANTED_KEYS[txt] and inst.AbsolutePosition.Y > vp.Y * 0.58 then
-                    local p = inst.Parent
-                    for _ = 1, 3 do
-                        if p and p.Parent and p:IsA("GuiObject") then
-                            local gp = p.Parent
-                            local b = buckets[gp]
-                            if not b then b = {}; buckets[gp] = b end
-                            b[txt] = { lbl = inst, slot = p }
-                            p = gp
-                        else break end
+    -- 1. Cerca ProximityPrompt o BillboardGui in workspace vicino al Beacon (max 45 studs)
+    local bestPrompt, bestPromptDist = nil, 45
+    local bestBillboardBtn = nil
+
+    for _, inst in ipairs(workspace:GetDescendants()) do
+        if inst:IsA("ProximityPrompt") and inst.Enabled then
+            local pObj = inst.Parent
+            local pos = (pObj and pObj:IsA("BasePart")) and pObj.Position
+                or (pObj and pObj:IsA("Model") and pObj:GetPivot().Position)
+                or nil
+            if pos then
+                local d = (pos - refPos).Magnitude
+                local txt = string.lower((inst.ActionText or "") .. " " .. (inst.ObjectText or ""))
+                if d < bestPromptDist and (string.find(txt, "beacon", 1, true) or string.find(txt, "use", 1, true) or d < 18) then
+                    bestPrompt, bestPromptDist = inst, d
+                end
+            end
+        elseif (inst:IsA("TextLabel") or inst:IsA("TextButton")) and inst:FindFirstAncestorWhichIsA("BillboardGui") then
+            if string.find(string.lower(inst.Text or ""), "use the beacon", 1, true) then
+                bestBillboardBtn = findClickableAncestor(inst)
+            end
+        end
+    end
+
+    if bestPrompt then
+        if type(fireproximityprompt) == "function" then
+            pcall(fireproximityprompt, bestPrompt)
+        else
+            pcall(function()
+                bestPrompt:InputHoldBegin()
+                task.wait((bestPrompt.HoldDuration or 0.5) + 0.15)
+                bestPrompt:InputHoldEnd()
+            end)
+        end
+        return true
+    end
+
+    if bestBillboardBtn then
+        return clickGuiObject(bestBillboardBtn)
+    end
+
+    -- 2. Fallback: cerca "Use the Beacon" in PlayerGui
+    local guiBtn = findGuiByText("use the beacon", true)
+    if guiBtn then
+        return clickGuiObject(guiBtn)
+    end
+    return false
+end
+
+local function walkToWaypointBlocking(wpKey, stopRadius, maxSec)
+    local wp = WaypointStore.GetVector(wpKey)
+    if not wp then return false, "MISSING_WP_" .. wpKey end
+
+    local startT = os.clock()
+    local lastTick = os.clock()
+    while State.Alive and State.Hop.Active and (os.clock() - startT) < maxSec do
+        if not isPlayerAlive() then
+            task.wait(0.25)
+        else
+            local now = os.clock()
+            local dt = math.clamp(now - lastTick, 0.005, 0.05)
+            lastTick = now
+            local hrp, hum, char = getRoot(), getHumanoid(), getCharacter()
+            if hrp and hum and char then
+                local arrived = LocomotionEngine.NavigateToPoint(now, dt, hrp, hum, char, wp, stopRadius, true)
+                if arrived then
+                    InputController.ResetAll()
+                    return true
+                end
+            end
+        end
+        RunService.Heartbeat:Wait()
+    end
+    InputController.ResetAll()
+    return false, "TIMEOUT_WP_" .. wpKey
+end
+
+local function queueAutoReexecute()
+    State.ResumeAfterHopFlag = true
+    WaypointStore.SaveToDisk()
+
+    local qot = (type(queue_on_teleport) == "function" and queue_on_teleport)
+        or (syn and type(syn.queue_on_teleport) == "function" and syn.queue_on_teleport)
+        or (fluxus and type(fluxus.queue_on_teleport) == "function" and fluxus.queue_on_teleport)
+        or nil
+
+    if not qot then
+        Diag.Log("HOP_NO_QUEUE_ON_TELEPORT")
+        return false
+    end
+
+    local url = trim(Cfg.ScriptUrl)
+    if url ~= "" then
+        local payload = string.format('getgenv().__KrampusUrl = %q; getgenv().__KrampusAutoResume = true; loadstring(game:HttpGet(%q))()', url, url)
+        pcall(qot, payload)
+        Diag.Log("HOP_QUEUED_URL")
+        return true
+    elseif fileExists("ascendia_krampus_script.lua") then
+        pcall(qot, 'getgenv().__KrampusAutoResume = true; loadstring(readfile("ascendia_krampus_script.lua"))()')
+        Diag.Log("HOP_QUEUED_FILE")
+        return true
+    else
+        Diag.LogFallbackOnce("HOP_NO_URL", "Imposta ScriptUrl in Waypoint & Hop per auto-reexecute al teleport")
+        return false
+    end
+end
+
+local function findServerScrollingFrame()
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    if not pg then return nil end
+    local bestSf, bestScore = nil, 0
+
+    for _, sf in ipairs(pg:GetDescendants()) do
+        if sf:IsA("ScrollingFrame") and isGuiVisible(sf) then
+            local ratioHits = 0
+            for _, desc in ipairs(sf:GetDescendants()) do
+                if desc:IsA("TextLabel") and desc.Visible then
+                    if string.match(desc.Text or "", "(%d+)%s*/%s*(%d+)") then
+                        ratioHits = ratioHits + 1
                     end
                 end
             end
-        end
-
-        local bestContainer, bestScore = nil, 0
-        for gp, map in pairs(buckets) do
-            local score = 0
-            for k in pairs(WANTED_KEYS) do if map[k] then score = score + 1 end end
-            if score > bestScore then bestScore, bestContainer = score, gp end
-        end
-        if bestContainer and bestScore >= 2 then
-            ui.HotbarContainer = bestContainer
-            local map = buckets[bestContainer]
-            for i = 1, 5 do
-                local k = SLOT_ORDER[i]
-                if map[k] then
-                    ui.Slots[k] = { frame = findSlotAncestor(map[k].lbl, bestContainer), keyLabel = map[k].lbl }
-                end
+            if ratioHits > bestScore then
+                bestScore, bestSf = ratioHits, sf
             end
         end
-        table.clear(buckets)
     end
+    return bestSf
+end
 
-    if not (ui.StaminaFill and ui.StaminaFill.Parent and ui.StaminaBg and ui.StaminaBg.Parent) then
-        local bestBar, bestParent, bestScore = nil, nil, 0
-        for _, inst in ipairs(pg:GetDescendants()) do
-            if (inst:IsA("Frame") or inst:IsA("ImageLabel")) and isGuiVisible(inst) then
-                local pos, sz = inst.AbsolutePosition, inst.AbsoluteSize
-                if pos.X < vp.X * 0.35 and pos.Y < vp.Y * 0.25 and sz.X > 45 and sz.Y >= 5 and sz.Y <= 34 then
-                    local col = inst:IsA("ImageLabel") and inst.ImageColor3 or inst.BackgroundColor3
-                    local tr = inst:IsA("ImageLabel") and inst.ImageTransparency or inst.BackgroundTransparency
-                    local nl = string.lower(inst:GetFullName())
-                    local nameMatch = string.find(nl, "stam", 1, true) or string.find(nl, "energy", 1, true) or string.find(nl, "ki", 1, true)
-                    local isBlue = tr < 0.5 and col.B > 0.45 and col.B > col.R * 1.3
-                    if nameMatch or isBlue then
-                        local par = inst.Parent
-                        if par and par:IsA("GuiObject") and par.AbsoluteSize.X >= sz.X then
-                            local sc = sz.X + (nameMatch and 500 or 0)
-                            if sc > bestScore then bestScore, bestBar, bestParent = sc, inst, par end
+local function findJoinButtonInRow(row)
+    local bestBtn, bestScore = nil, 0
+    for _, d in ipairs(row:GetDescendants()) do
+        if (d:IsA("TextButton") or d:IsA("ImageButton")) and d.Visible then
+            local sc = 10
+            local txt = string.lower(d:IsA("TextButton") and (d.Text or "") or "")
+            if string.find(txt, "join", 1, true) then sc = sc + 80 end
+            if isYellowColor(d.BackgroundColor3) or (d:IsA("ImageButton") and isYellowColor(d.ImageColor3)) then
+                sc = sc + 40
+            end
+            if sc > bestScore then bestScore, bestBtn = sc, d end
+        elseif d:IsA("TextLabel") and d.Visible and string.find(string.lower(d.Text or ""), "join", 1, true) then
+            local parentBtn = findClickableAncestor(d)
+            if parentBtn and parentBtn:IsA("GuiObject") then
+                return parentBtn
+            end
+        end
+    end
+    return bestBtn
+end
+
+local function extractCandidatesFromScrollFrame(sf, curJobId, curSrvName, triedRows)
+    local found = {}
+    local seenRow = {}
+
+    for _, desc in ipairs(sf:GetDescendants()) do
+        if desc:IsA("TextLabel") and desc.Visible then
+            local cStr, mStr = string.match(desc.Text or "", "(%d+)%s*/%s*(%d+)")
+            if cStr and mStr then
+                local curP, maxP = tonumber(cStr), tonumber(mStr)
+                if curP and maxP and maxP == 15 and (curP == 14 or curP == 13) then
+                    -- Risale alla riga contenitore dentro ScrollingFrame
+                    local row = desc
+                    while row.Parent and row.Parent ~= sf do
+                        row = row.Parent
+                    end
+                    if row and row ~= sf and not seenRow[row] then
+                        seenRow[row] = true
+                        local rowTexts = {}
+                        local isCurrent = false
+                        for _, tObj in ipairs(row:GetDescendants()) do
+                            if tObj:IsA("TextLabel") and tObj.Visible then
+                                local t = trim(tObj.Text)
+                                rowTexts[#rowTexts + 1] = t
+                                if curJobId ~= "" and string.find(t, curJobId, 1, true) then isCurrent = true end
+                                if curSrvName ~= "" and t == curSrvName then isCurrent = true end
+                                if string.find(string.lower(t), "current", 1, true) then isCurrent = true end
+                            end
+                        end
+                        local rowKey = table.concat(rowTexts, "|")
+                        if not isCurrent and rowKey ~= "" and not triedRows[rowKey] then
+                            local joinBtn = findJoinButtonInRow(row)
+                            if joinBtn then
+                                found[#found + 1] = {
+                                    key = rowKey,
+                                    players = curP,
+                                    priority = (curP == 14) and 2 or 1,
+                                    btn = joinBtn,
+                                }
+                            end
                         end
                     end
                 end
             end
         end
-        if bestBar and bestParent then ui.StaminaFill, ui.StaminaBg = bestBar, bestParent end
     end
 
-    if not (ui.BossTimerLbl and ui.BossTimerLbl.Parent) then
-        ui.BossTimerLbl = nil
-        for _, inst in ipairs(pg:GetDescendants()) do
-            if inst:IsA("TextLabel") and isGuiVisible(inst) then
-                local pos = inst.AbsolutePosition
-                if pos.X > vp.X * 0.25 and pos.X < vp.X * 0.75 and pos.Y < vp.Y * 0.22 then
-                    if string.match(trim(inst.Text), "^%d+:%d%d$") then ui.BossTimerLbl = inst break end
-                end
-            end
-        end
-    end
+    table.sort(found, function(a, b) return a.priority > b.priority end)
+    return found
 end
 
-local function readSlotCooldown(slotInfo)
-    if not slotInfo or not slotInfo.frame or not slotInfo.frame.Parent then return false, 0 end
-    local frame, keyLbl = slotInfo.frame, slotInfo.keyLabel
-    local foundCd, cdSec = false, 0
-    for _, d in ipairs(frame:GetDescendants()) do
-        if d ~= keyLbl and d:IsA("TextLabel") and d.Visible and d.TextTransparency < 0.85 then
-            local t = trim(d.Text)
-            if t ~= "" and string.len(t) <= 8 then
-                local n = tonumber(string.match(t, "^(%d+%.?%d*)s?$"))
-                if n and n > 0 and n < 120 then
-                    local nl, col = string.lower(d.Name), d.TextColor3
-                    local isCdCol = (col.R > 0.55 and col.G < 0.50 and col.B < 0.50) or string.find(t, ".", 1, true)
-                    if isCdCol or string.find(nl, "cd", 1, true) or string.find(nl, "cool", 1, true) then
-                        foundCd, cdSec = true, math.max(cdSec, n)
+function BeaconHopMachine.Run()
+    if State.Hop.Active or not State.Alive then return end
+    State.Hop.Active = true
+    State.Hop.CycleCount = State.Hop.CycleCount + 1
+    State.Hop.StartJobId = game.JobId
+    table.clear(State.Hop.TriedRows)
+
+    TargetLockService.ExecuteTeardown("SERVER_HOP", false)
+    Diag.Log("HOP_START", "Lv200=" .. tostring(State.Lv200Count))
+
+    -- Hook stato teleport fallito
+    local tpFailConn = LocalPlayer.OnTeleport:Connect(function(tpState)
+        if tpState == Enum.TeleportState.Failed then
+            State.Hop.TeleportFailed = true
+        end
+    end)
+
+    task.spawn(function()
+        local function abortHop(msg)
+            State.Hop.LastError = msg
+            State.Hop.Step = "IDLE"
+            State.Hop.Active = false
+            pcall(function() tpFailConn:Disconnect() end)
+            Diag.Log("HOP_ABORT", msg)
+            toast("Server Hop", msg)
+        end
+
+        -- Step 1a: Alberi vicino al Beacon (se salvato)
+        if WaypointStore.GetVector("BeaconTrees") then
+            State.Hop.Step = "MOVE_TO_BEACON_TREES"
+            local ok, err = walkToWaypointBlocking("BeaconTrees", 6.5, 28)
+            if not ok then return abortHop(err) end
+        end
+
+        -- Step 1b: Posizione Beacon
+        if not WaypointStore.GetVector("BeaconPos") then
+            return abortHop("Waypoint 'Posizione Beacon' mancante!")
+        end
+        State.Hop.Step = "MOVE_TO_BEACON"
+        local okB, errB = walkToWaypointBlocking("BeaconPos", 5.5, 24)
+        if not okB then return abortHop(errB) end
+
+        -- Step 2: Use the Beacon
+        State.Hop.Step = "USE_BEACON"
+        local beaconPos = WaypointStore.GetVector("BeaconPos")
+        local openedMenu = false
+        for attempt = 1, 4 do
+            if not State.Alive or not State.Hop.Active then break end
+            activateBeaconPromptOrGui(beaconPos)
+            task.wait(0.9)
+            local evBtn = findGuiByText("Christmas Event", true)
+            if evBtn then
+                openedMenu = true
+                break
+            end
+        end
+        if not openedMenu then
+            return abortHop("Menu Beacon / 'Christmas Event' non aperto")
+        end
+
+        -- Step 3: Open Christmas Event
+        State.Hop.Step = "OPEN_CHRISTMAS_EVENT"
+        local evBtn = findGuiByText("Christmas Event", true)
+        if evBtn then clickGuiObject(evBtn) end
+
+        local sf = nil
+        for _ = 1, 20 do
+            task.wait(0.3)
+            sf = findServerScrollingFrame()
+            if sf then break end
+        end
+        if not sf then
+            return abortHop("Lista server non comparsa")
+        end
+
+        -- Step 4 & 5: Scan + Scroll + Filter (14/15 -> 13/15) + Click Join + Verify JobId
+        while State.Alive and State.Hop.Active do
+            State.Hop.Step = "SCAN_AND_SCROLL_SERVER_LIST"
+            local allCandidates = {}
+            local seenKey = {}
+
+            for pass = 1, Cfg.HopMaxScrollPasses do
+                local maxY = math.max(0, sf.AbsoluteCanvasSize.Y - sf.AbsoluteWindowSize.Y)
+                local stepY = math.max(70, sf.AbsoluteWindowSize.Y * 0.65)
+                local curY = 0
+                sf.CanvasPosition = Vector2.new(0, 0)
+                task.wait(0.25)
+
+                while State.Alive and State.Hop.Active do
+                    local batch = extractCandidatesFromScrollFrame(sf, State.Hop.StartJobId, State.Hop.CurrentServerName, State.Hop.TriedRows)
+                    for _, c in ipairs(batch) do
+                        if not seenKey[c.key] then
+                            seenKey[c.key] = true
+                            allCandidates[#allCandidates + 1] = c
+                        end
+                    end
+                    if curY >= maxY then break end
+                    curY = math.min(maxY, curY + stepY)
+                    sf.CanvasPosition = Vector2.new(0, curY)
+                    task.wait(0.25)
+                end
+
+                -- Scorri anche verso l'alto nella seconda passata
+                if pass == 1 and maxY > 0 then
+                    sf.CanvasPosition = Vector2.new(0, maxY * 0.5)
+                    task.wait(0.2)
+                end
+            end
+
+            table.sort(allCandidates, function(a, b) return a.priority > b.priority end)
+
+            if #allCandidates == 0 then
+                Diag.Log("HOP_NO_13_14_SERVERS_WAIT")
+                table.clear(State.Hop.TriedRows)
+                task.wait(3.5)
+            else
+                local joined = false
+                for _, cand in ipairs(allCandidates) do
+                    if not State.Alive or not State.Hop.Active then break end
+                    State.Hop.Step = "CLICK_JOIN"
+                    State.Hop.TeleportFailed = false
+                    State.Hop.TriedRows[cand.key] = true
+
+                    -- Step 6: Prepara auto-reexecute prima del click Join
+                    queueAutoReexecute()
+
+                    -- Riporta il pulsante nello schermo se necessario
+                    if cand.btn and cand.btn.Parent then
+                        clickGuiObject(cand.btn)
+                    end
+
+                    State.Hop.Step = "WAIT_TELEPORT"
+                    local waitUntil = os.clock() + Cfg.HopConfirmTimeoutSec
+                    while os.clock() < waitUntil and State.Alive and State.Hop.Active do
+                        if game.JobId ~= State.Hop.StartJobId then
+                            joined = true
+                            break
+                        end
+                        if State.Hop.TeleportFailed then
+                            break
+                        end
+                        task.wait(0.4)
+                    end
+
+                    if joined then
+                        break
+                    else
+                        Diag.Log("HOP_JOIN_FAILED_RETRY", string.format("%d/15", cand.players))
                     end
                 end
-            end
-        elseif (d:IsA("Frame") or d:IsA("ImageLabel")) and d ~= frame and d.Visible and frame.AbsoluteSize.Y > 8 then
-            local nl = string.lower(d.Name)
-            if string.find(nl, "cooldown", 1, true) or string.find(nl, "cd", 1, true) then
-                local ratioY = d.AbsoluteSize.Y / frame.AbsoluteSize.Y
-                local tr = d:IsA("ImageLabel") and d.ImageTransparency or d.BackgroundTransparency
-                if tr < 0.85 and ratioY > 0.03 and ratioY < 0.97 then foundCd = true end
+
+                if joined then
+                    State.Hop.Active = false
+                    State.Hop.Step = "IDLE"
+                    pcall(function() tpFailConn:Disconnect() end)
+                    return
+                end
             end
         end
-    end
-    return foundCd, cdSec
-end
 
-local function readRealStamina()
-    local char = getCharacter()
-    if char then
-        local s = char:GetAttribute("Stamina") or char:GetAttribute("CurrentStamina") or char:GetAttribute("Energy")
-        local m = char:GetAttribute("MaxStamina") or char:GetAttribute("MaxEnergy")
-        if type(s) == "number" and type(m) == "number" and m > 0 then return math.clamp(s / m, 0, 1) end
-    end
-    local ls = LocalPlayer:GetAttribute("Stamina") or LocalPlayer:GetAttribute("CurrentStamina")
-    local lm = LocalPlayer:GetAttribute("MaxStamina")
-    if type(ls) == "number" and type(lm) == "number" and lm > 0 then return math.clamp(ls / lm, 0, 1) end
-
-    local fill, bg = State.UI.StaminaFill, State.UI.StaminaBg
-    if fill and bg and fill.Parent and bg.Parent and bg.AbsoluteSize.X > 10 then
-        return math.clamp(fill.AbsoluteSize.X / bg.AbsoluteSize.X, 0, 1)
-    end
-    return 1
-end
-
-function UIReader.Tick()
-    local now = os.clock()
-    if now - State.UI.LastScan >= 3.0 then
-        State.UI.LastScan = now
-        UIReader.Discover()
-    end
-
-    local ratio = readRealStamina()
-    if ratio < Cfg.MinStaminaForDash then
-        if State.UI.StaminaLowSince == 0 then
-            State.UI.StaminaLowSince = now
-        elseif (now - State.UI.StaminaLowSince) > 4.0 and now > State.DashingUntil + 1.5 then
-            ratio = 1
-        end
-    else
-        State.UI.StaminaLowSince = 0
-    end
-    State.UI.StaminaRatio = ratio
-
-    if Cfg.UseRealTimeUI then
-        local c2, s2 = readSlotCooldown(State.UI.Slots["2"])
-        local c3, s3 = readSlotCooldown(State.UI.Slots["3"])
-        if c2 then
-            if State.UI.ClapCdSince == 0 then State.UI.ClapCdSince = now end
-            if s2 == 0 and (now - State.UI.ClapCdSince) > Cfg.DemonClapCd then c2 = false end
-        else State.UI.ClapCdSince = 0 end
-        if c3 then
-            if State.UI.BlazeCdSince == 0 then State.UI.BlazeCdSince = now end
-            if s3 == 0 and (now - State.UI.BlazeCdSince) > Cfg.HellblazeCd then c3 = false end
-        else State.UI.BlazeCdSince = 0 end
-
-        State.UI.ClapOnCd, State.UI.ClapCdLeft = c2, s2
-        State.UI.BlazeOnCd, State.UI.BlazeCdLeft = c3, s3
-        if c2 and s2 > 0 then State.NextDemonClap = math.max(State.NextDemonClap, now + s2 + 0.06) end
-        if c3 and s3 > 0 then State.NextHellblaze = math.max(State.NextHellblaze, now + s3 + 0.06) end
-        State.UI.RespawnText = (State.UI.BossTimerLbl and State.UI.BossTimerLbl.Parent) and trim(State.UI.BossTimerLbl.Text) or nil
-    end
+        pcall(function() tpFailConn:Disconnect() end)
+    end)
 end
 
 -- =====================================================================
--- LOOP & WATCHERS ISOLATI
+-- LOOP UTILITIES & WATCHERS
 -- =====================================================================
 local function startLoop(key, interval, step)
     local id = (State.Running[key] or 0) + 1
@@ -1775,6 +2969,7 @@ local function loopToggle(tab, name, flag, interval, step, onToggle)
     return t
 end
 
+-- Watcher Target Krampus
 task.spawn(function()
     while State.Alive do
         safeRun("TargetWatcher", TargetLockService.Tick)
@@ -1782,19 +2977,29 @@ task.spawn(function()
     end
 end)
 
+-- Watcher Lobby Lv 200 + Phase Coordinator + KiHeal
 task.spawn(function()
     while State.Alive do
-        safeRun("DmSupervisor", function()
-            if State.DmLease.AutoEnabled then
-                local mob, _, dist = TargetLockService.GetLocked()
-                if mob then DmMachine.TryAcquireLease(mob, dist) end
+        safeRun("Supervisor", function()
+            local now = os.clock()
+            -- Controlla la lobby periodicamente prima di ingaggiare (o se non siamo in fight)
+            if not State.LockedTarget and not State.Hop.Active and (now - State.LastLobbyScanAt) >= 2.0 then
+                local _, okReq = LobbyInspector.Scan()
+                if State.MasterActive and not okReq and (now - State.ScriptStartAt) >= Cfg.LobbyGraceSec then
+                    BeaconHopMachine.Run()
+                    return
+                end
             end
-            -- Conferma morte locale prima di revocare DM (protegge da glitch trasformazione)
+
+            PhaseCoordinator.Tick()
+            KiHealController.Tick(State.MasterActive or State.Toggles["AutoKiHeal"] and State.Toggles["AutoKiHeal"].CurrentValue)
+
             if State.DmLease.Active and not isPlayerAlive() then
                 if State.LocalDeadSince == 0 then
-                    State.LocalDeadSince = os.clock()
-                elseif (os.clock() - State.LocalDeadSince) >= 0.25 then
+                    State.LocalDeadSince = now
+                elseif (now - State.LocalDeadSince) >= 0.30 then
                     InputController.ResetAll()
+                    AxeController.SetEnabled(false)
                     DmMachine.RevokeLease("PLAYER_DEAD")
                 end
             else
@@ -1805,76 +3010,69 @@ task.spawn(function()
     end
 end)
 
+-- Watcher UIReader
 task.spawn(function()
     while State.Alive do
         safeRun("UIReader", UIReader.Tick)
-        task.wait(0.12)
+        task.wait((State.FpsSmooth < 35) and 0.22 or 0.12)
     end
 end)
 
-local function scanNearby(maxDist, includeDebug)
-    local myRoot = getRoot()
-    local myPos = myRoot and myRoot.Position or (workspace.CurrentCamera and workspace.CurrentCamera.CFrame.Position or Vector3.zero)
-    local found = {}
-
-    for _, inst in ipairs(workspace:GetDescendants()) do
-        if inst:IsA("Model") and inst ~= getCharacter() and not isIgnoredEntity(inst) then
-            if inst:FindFirstChildOfClass("Humanoid") or inst:GetAttribute("Health") or inst:GetAttribute("HP") then
-                local mRoot = getMobRoot(inst) or inst:FindFirstChildWhichIsA("BasePart")
-                if mRoot then
-                    local dist = (myPos - mRoot.Position).Magnitude
-                    if dist <= maxDist then found[#found + 1] = { mob = inst, dist = dist } end
-                end
-            end
-        end
+local function buildDiagReport()
+    UIReader.Discover()
+    LobbyInspector.Scan()
+    local lines = {
+        "=== ASCENDIA KRAMPUS V8 DIAGNOSTICA ===",
+        Diag.Summary(),
+        "JobId: " .. tostring(game.JobId),
+        "Lobby Lv200 (" .. State.Lv200Count .. "/" .. Cfg.MinLv200Players .. "): " .. State.Lv200Summary,
+        "Krampus Lock: " .. (State.LockedTarget and State.LockedTarget.Name or "nil"),
+        "DmButtonUI: " .. tostring(State.UI.DmButtonFrame and State.UI.DmButtonFrame:GetFullName() or "non trovato"),
+        "StaminaBar: " .. tostring(State.UI.StaminaFill and State.UI.StaminaFill:GetFullName() or "non trovata"),
+        "KiHeal Count: " .. tostring(State.KiHeal.Count),
+        "Waypoints JSON (" .. WAYPOINT_FILE .. "):",
+        "  BeaconPos: " .. (WaypointStore.GetVector("BeaconPos") and "OK" or "MANCANTE"),
+        "  BeaconTrees: " .. (WaypointStore.GetVector("BeaconTrees") and "OK" or "MANCANTE"),
+        "  KrampusPos: " .. (WaypointStore.GetVector("KrampusPos") and "OK" or "MANCANTE"),
+        "  KrampusTrees: " .. (WaypointStore.GetVector("KrampusTrees") and "OK" or "MANCANTE"),
+        "Ultimi Eventi:",
+    }
+    for i = math.max(1, #State.DiagHistory - 18), #State.DiagHistory do
+        lines[#lines + 1] = "  " .. State.DiagHistory[i]
     end
-    table.sort(found, function(a, b) return a.dist < b.dist end)
-
-    local lines = { "Mob vicini (" .. #found .. "):" }
-    for i = 1, math.min(#found, 6) do
-        local _, hp, mhp = getMobHealth(found[i].mob, true)
-        lines[#lines + 1] = string.format("%d) %s | %.0f/%.0f | %.0f studs", i, found[i].mob:GetFullName(), hp, mhp, found[i].dist)
-    end
-    if includeDebug then
-        UIReader.Discover()
-        lines[#lines + 1] = "\nDiagnostica V6:"
-        lines[#lines + 1] = "  " .. Diag.Summary()
-        lines[#lines + 1] = "  TargetId: " .. (State.LockedTarget and State.LockedTarget.Name or "nil")
-        lines[#lines + 1] = "  InputMode: " .. Cfg.InputMode .. " | Hold: " .. State.MoveHold .. " | Sprint: " .. tostring(State.SprintToggle)
-        lines[#lines + 1] = "\nUltimi Eventi DM/Sistema:"
-        for i = math.max(1, #State.DiagHistory - 15), #State.DiagHistory do
-            lines[#lines + 1] = "  " .. State.DiagHistory[i]
-        end
-    end
-    return table.concat(lines, "\n"), found
+    return table.concat(lines, "\n")
 end
 
 -- =====================================================================
--- INTERFACCIA RAYFIELD
+-- INTERFACCIA RAYFIELD (4 SCHEDE)
 -- =====================================================================
 local MASTER_FLAGS = {
     "VisualLock",
     "LegitMove",
     "AutoKiLock",
-    "AutoEquip",
     "AutoDemonMark",
-    "AutoSkills",
-    "AutoAttack",
+    "AutoKiHeal",
     "AutoAntiAFK",
 }
 
-MainTab:CreateSection("Telemetria Live")
-local TargetLabel   = MainTab:CreateLabel("Primary: in ricerca...")
-local ResourceLabel = MainTab:CreateLabel("DM=IDLE | IDLE | Vel=0.0 | DashQ=0")
+MainTab:CreateSection("Stato Krampus & Lobby")
+local LobbyLabel    = MainTab:CreateLabel("Lobby Lv 200: scansione...")
+local TargetLabel   = MainTab:CreateLabel("Krampus: in attesa...")
+local ResourceLabel = MainTab:CreateLabel("Fase=IDLE | DM=IDLE | HP=100% | Stam=100%")
 local StatsLabel    = MainTab:CreateLabel("Kill: 0 | Ultimo: - | Media: - | Migliore: -")
 
 local function toggleAll(Value)
     if State.MasterBusy then return end
     State.MasterBusy = true
+    State.MasterActive = Value
     task.spawn(function()
         if not Value and State.Ready then
             State.DmLease.AutoEnabled = false
+            State.Hop.Active = false
+            AxeController.SetEnabled(false)
             TargetLockService.ExecuteTeardown("EXPLICIT_STOP", false)
+        elseif Value then
+            LobbyInspector.Scan()
         end
         for i = 1, #MASTER_FLAGS do
             if not State.Alive then break end
@@ -1889,7 +3087,7 @@ local function toggleAll(Value)
 end
 
 State.Toggles["MasterToggle"] = MainTab:CreateToggle({
-    Name = "AVVIA TUTTO (Engine V6)",
+    Name = "AVVIA TUTTO (Krampus AFK V8)",
     CurrentValue = false,
     Flag = "MasterToggle",
     Callback = toggleAll,
@@ -1906,59 +3104,10 @@ MainTab:CreateKeybind({
     end,
 })
 
-MainTab:CreateSection("Primary Target Lock (esclusivo)")
-local FilterInput = nil
-local ScanLabel = MainTab:CreateLabel("Lock vincolato fino a fine confermata")
-
-MainTab:CreateButton({
-    Name = "Individua nemici vicini",
-    Callback = function()
-        local txt, list = scanNearby(250, false)
-        if type(setclipboard) == "function" then pcall(setclipboard, txt) end
-        if list[1] then
-            local base = stripUuid(list[1].mob.Name)
-            ScanLabel:Set(string.format("Piu' vicino: %s (%.0f studs)", base, list[1].dist))
-            toast("Trovati " .. #list, "Piu' vicino: " .. base)
-        else
-            ScanLabel:Set("Nessun nemico entro 250 studs")
-        end
-    end,
-})
-
-MainTab:CreateButton({
-    Name = "Fissa nemico piu' vicino",
-    Callback = function()
-        local _, list = scanNearby(250, false)
-        if list[1] then
-            local base = stripUuid(list[1].mob.Name)
-            TargetLockService.ExecuteTeardown("EXPLICIT_STOP", false)
-            State.PrimaryBaseName = base
-            Cfg.TargetFilter = base
-            State.MobFolder = nil
-            if FilterInput then pcall(function() FilterInput:Set(base) end) end
-            ScanLabel:Set("Primary fissato: " .. base)
-            toast("Primary Target", base)
-        end
-    end,
-})
-
-MainTab:CreateButton({
-    Name = "Reset bersaglio",
-    Callback = function()
-        TargetLockService.ExecuteTeardown("EXPLICIT_STOP", false)
-        State.PrimaryBaseName = ""
-        Cfg.TargetFilter = ""
-        State.MobFolder = nil
-        if FilterInput then pcall(function() FilterInput:Set("") end) end
-        ScanLabel:Set("Lock vincolato fino a fine confermata")
-        toast("Primary Target", "Resettato.")
-    end,
-})
-
 MainTab:CreateSection("Moduli")
 
 State.Toggles["VisualLock"] = MainTab:CreateToggle({
-    Name = "Lock Visivo (CameraTracker)",
+    Name = "Lock Visivo su Krampus",
     CurrentValue = false,
     Flag = "VisualLock",
     Callback = function(Value)
@@ -1968,13 +3117,12 @@ State.Toggles["VisualLock"] = MainTab:CreateToggle({
 })
 
 State.Toggles["LegitMove"] = MainTab:CreateToggle({
-    Name = "Locomozione Organica + Dash",
+    Name = "Locomozione Organica + Schivata Predittiva",
     CurrentValue = false,
     Flag = "LegitMove",
     Callback = function(Value)
         if State.Conns.MoveConn then State.Conns.MoveConn:Disconnect() State.Conns.MoveConn = nil end
         pcall(function() RunService:UnbindFromRenderStep(INPUT_HOLD_BIND) end)
-
         if not Value then
             State.MovePhase = "IDLE"
             State.VelX, State.VelZ, State.InertiaMag = 0, 0, 0
@@ -1983,7 +3131,6 @@ State.Toggles["LegitMove"] = MainTab:CreateToggle({
             if hum then hum.AutoRotate = true end
             return
         end
-
         InputController.BindAnalogStep()
         State.Conns.MoveConn = RunService.Heartbeat:Connect(function(rawDt)
             if not State.Alive then return end
@@ -1992,13 +3139,12 @@ State.Toggles["LegitMove"] = MainTab:CreateToggle({
     end,
 })
 
-loopToggle(MainTab, "Auto KiLock (CastSkill_RF)", "AutoKiLock", 0.20, function()
+loopToggle(MainTab, "Auto KiLock (solo Krampus)", "AutoKiLock", 0.20, function()
     local now = os.clock()
-    if not isPlayerAlive() or now < State.KiLockInFlightUntil then return end
+    if not isPlayerAlive() or State.Hop.Active or now < State.KiLockInFlightUntil then return end
     local mob = TargetLockService.GetLocked()
     if not mob then State.KiLockedTarget = nil return end
     if mob == State.KiLockedTarget and (now - State.KiLockedAt < Cfg.LockRefresh) then return end
-
     State.KiLockInFlightUntil = now + 0.65
     NetTransport.InvokeDynamicAsync("CastSkill_RF", BYTES.KiLockPrefix, mob.Name, function(ok)
         State.KiLockInFlightUntil = 0
@@ -2006,95 +3152,20 @@ loopToggle(MainTab, "Auto KiLock (CastSkill_RF)", "AutoKiLock", 0.20, function()
     end)
 end)
 
-loopToggle(MainTab, "Auto Equip Arma (Smart Safe)", "AutoEquip", function()
-    return randRange(Cfg.EquipInterval, Cfg.EquipInterval + 0.8)
-end, function()
-    if not isPlayerAlive() then return end
-    local char = getCharacter()
-    if Cfg.SmartEquip and char then
-        if char:FindFirstChildWhichIsA("Tool") then return end
-        if Cfg.EquipCheckAttr then
-            if char:GetAttribute("Equipped") == true or char:GetAttribute("WeaponEquipped") == true then return end
-        end
-    end
-    NetTransport.InvokeStaticAsync("WeaponRequest_RF", "Equip")
-end)
-
 State.Toggles["AutoDemonMark"] = MainTab:CreateToggle({
-    Name = "Auto Demon Mark (Lease Protetto)",
+    Name = "Alternanza Demon Mark <-> Ascia (Cerchio Giallo)",
     CurrentValue = false,
     Flag = "AutoDemonMark",
     Callback = function(Value)
-        -- Blocca solo nuove acquisizioni future se disattivato:
-        -- MAI revoca un Lease DM attivo in combattimento (solo eventi terminali!).
         State.DmLease.AutoEnabled = Value
     end,
 })
 
-loopToggle(MainTab, "Auto Skill", "AutoSkills", 0.10, function()
-    local now = os.clock()
-    if not isPlayerAlive() or now < State.SkillInFlightUntil then return end
-    if State.UI.StaminaRatio < Cfg.MinStaminaForSkill then return end
-    local mob, _, dist = TargetLockService.GetLocked()
-    if not mob or dist > (State.TargetRadius + Cfg.SkillRangePad) then return end
-
-    local function tryCast(skillName, uiBlocked, nextField, cdSec)
-        if (Cfg.UseRealTimeUI and uiBlocked) or now < State[nextField] then return false end
-        State.SkillInFlightUntil = now + 0.45
-        State.CastingUntil = now + 0.15
-        State[nextField] = now + cdSec + randRange(0.06, 0.22)
-        NetTransport.InvokeDynamicAsync("CastSkill_RF", BYTES.CastPrefix, skillName, function()
-            State.SkillInFlightUntil = 0
-        end)
-        return true
-    end
-
-    if tryCast("DemonClap", State.UI.ClapOnCd, "NextDemonClap", Cfg.DemonClapCd) then return end
-    if tryCast("Hellblaze", State.UI.BlazeOnCd, "NextHellblaze", Cfg.HellblazeCd) then return end
-    if Cfg.IncludeFrostBreath then tryCast("FrostBreath", false, "NextFrostBreath", Cfg.FrostBreathCd) end
-end)
-
-loopToggle(MainTab, "Auto Attacco (M1)", "AutoAttack", function()
-    State.ComboHits = State.ComboHits + 1
-    if State.ComboHits >= State.ComboTarget then
-        State.ComboHits = 0
-        State.ComboTarget = math.random(5, 8)
-        return randRange(0.14, 0.20)
-    end
-    return randRange(Cfg.AttackInterval, Cfg.AttackInterval + 0.03)
-end, function()
-    if not isPlayerAlive() then return end
-    local now = os.clock()
-    if now < State.CastingUntil then return end
-    local mob, _, dist = TargetLockService.GetLocked()
-    if not mob or dist > (State.TargetRadius + Cfg.AttackRangePad) then return end
-
-    local char = getCharacter()
-    local tool = char and char:FindFirstChildWhichIsA("Tool")
-    if tool then pcall(function() tool:Activate() end) end
-
-    local cam = workspace.CurrentCamera
-    local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
-    local cx, cy = vp.X * 0.5, vp.Y * 0.5
-
-    if Cfg.UseVirtualInputManager and VirtualInputManager and not UserInputService:GetFocusedTextBox() then
-        pcall(function()
-            VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, true, game, 1)
-            task.defer(function()
-                pcall(function() VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, false, game, 1) end)
-            end)
-        end)
-    end
-    if Cfg.UseVirtualUser and VirtualUser then
-        pcall(function()
-            VirtualUser:CaptureController()
-            VirtualUser:ClickButton1(Vector2.new(cx, cy), cam and cam.CFrame or CFrame.new())
-        end)
-    end
-    if Cfg.UseMouse1Click and type(mouse1click) == "function" and not UserInputService:GetFocusedTextBox() then
-        pcall(mouse1click)
-    end
-end)
+State.Toggles["AutoKiHeal"] = MainTab:CreateToggle({
+    Name = "Auto KiHeal (sotto 50% HP, Cobalt buffer)",
+    CurrentValue = false,
+    Flag = "AutoKiHeal",
+})
 
 State.Toggles["AutoAntiAFK"] = MainTab:CreateToggle({
     Name = "Anti-AFK",
@@ -2118,43 +3189,119 @@ State.Toggles["AutoAntiAFK"] = MainTab:CreateToggle({
 })
 
 -- ---------------------------------------------------------------------
+-- Scheda WAYPOINT & HOP
+-- ---------------------------------------------------------------------
+WaypointTab:CreateSection("4 Waypoint Persistenti (JSON)")
+local WpLabels = {}
+
+local function refreshWaypointLabels()
+    local map = {
+        { key = "BeaconPos",    title = "1) Posizione Beacon" },
+        { key = "BeaconTrees",  title = "2) Alberi vicino al Beacon" },
+        { key = "KrampusPos",   title = "3) Posizione Krampus" },
+        { key = "KrampusTrees", title = "4) Alberi vicino a Krampus" },
+    }
+    for _, item in ipairs(map) do
+        local lbl = WpLabels[item.key]
+        if lbl then
+            local v = WaypointStore.GetVector(item.key)
+            if v then
+                lbl:Set(string.format("%s: SALVATO (%.0f, %.0f, %.0f)", item.title, v.X, v.Y, v.Z))
+            else
+                lbl:Set(item.title .. ": MANCANTE")
+            end
+        end
+    end
+end
+
+WpLabels.BeaconPos    = WaypointTab:CreateLabel("1) Posizione Beacon: ...")
+WpLabels.BeaconTrees  = WaypointTab:CreateLabel("2) Alberi vicino al Beacon: ...")
+WpLabels.KrampusPos   = WaypointTab:CreateLabel("3) Posizione Krampus: ...")
+WpLabels.KrampusTrees = WaypointTab:CreateLabel("4) Alberi vicino a Krampus: ...")
+refreshWaypointLabels()
+
+WaypointTab:CreateButton({ Name = "Salva posizione attuale -> Posizione Beacon", Callback = function() WaypointStore.SaveCurrent("BeaconPos", "Posizione Beacon"); refreshWaypointLabels() end })
+WaypointTab:CreateButton({ Name = "Salva posizione attuale -> Alberi vicino al Beacon", Callback = function() WaypointStore.SaveCurrent("BeaconTrees", "Alberi Beacon"); refreshWaypointLabels() end })
+WaypointTab:CreateButton({ Name = "Salva posizione attuale -> Posizione Krampus", Callback = function() WaypointStore.SaveCurrent("KrampusPos", "Posizione Krampus"); refreshWaypointLabels() end })
+WaypointTab:CreateButton({ Name = "Salva posizione attuale -> Alberi vicino a Krampus", Callback = function() WaypointStore.SaveCurrent("KrampusTrees", "Alberi Krampus"); refreshWaypointLabels() end })
+
+WaypointTab:CreateSection("Server Hop & Auto-Reexecute")
+
+WaypointTab:CreateInput({
+    Name = "URL Raw Script per queue_on_teleport (GitHub)",
+    CurrentValue = Cfg.ScriptUrl,
+    PlaceholderText = "https://raw.githubusercontent.com/...",
+    RemoveTextAfterFocusLost = false,
+    Flag = "ScriptUrlInput",
+    Callback = function(Text)
+        Cfg.ScriptUrl = trim(Text)
+        WaypointStore.SaveToDisk()
+    end,
+})
+
+WaypointTab:CreateButton({
+    Name = "Testa ora Server Hop via Beacon",
+    Callback = function()
+        BeaconHopMachine.Run()
+    end,
+})
+
+-- ---------------------------------------------------------------------
 -- Scheda IMPOSTAZIONI
 -- ---------------------------------------------------------------------
-SettingsTab:CreateSection("Target & Camera")
+SettingsTab:CreateSection("Soglie Risorse & Lobby")
 
-FilterInput = SettingsTab:CreateInput({
-    Name = "Nome Primary Target (vuoto = primo trovato)",
-    CurrentValue = Cfg.TargetFilter,
-    PlaceholderText = "es. Varkesh, Escanor...",
+SettingsTab:CreateInput({
+    Name = "Minimo player Lv 200 in lobby (default 5)",
+    CurrentValue = tostring(Cfg.MinLv200Players),
+    PlaceholderText = "5",
     RemoveTextAfterFocusLost = false,
-    Flag = "PrimaryTargetFilter",
+    Flag = "MinLv200Players",
     Callback = function(Text)
-        local clean = trim(Text)
-        if State.Ready and clean ~= State.PrimaryBaseName then
-            TargetLockService.ExecuteTeardown("EXPLICIT_STOP", false)
-            State.PrimaryBaseName = clean
-            Cfg.TargetFilter = clean
-            State.MobFolder = nil
-        else
-            State.PrimaryBaseName = clean
-            Cfg.TargetFilter = clean
-        end
+        local n = tonumber(Text)
+        if n and n >= 1 and n <= 15 then Cfg.MinLv200Players = math.floor(n) end
     end,
 })
 
 SettingsTab:CreateInput({
-    Name = "Fluidita' CameraTracker (4..35)",
-    CurrentValue = tostring(Cfg.VisualLockSmooth),
-    PlaceholderText = "12.5",
+    Name = "Soglia Stamina riserva % per dash/skill (default 40)",
+    CurrentValue = tostring(math.floor(Cfg.StaminaReserveThreshold * 100)),
+    PlaceholderText = "40",
     RemoveTextAfterFocusLost = false,
-    Flag = "VisualLockSmooth",
+    Flag = "StaminaReservePct",
     Callback = function(Text)
         local n = tonumber(Text)
-        if n and n >= 4 and n <= 35 then Cfg.VisualLockSmooth = n end
+        if n and n >= 5 and n <= 90 then Cfg.StaminaReserveThreshold = n / 100 end
     end,
 })
 
-SettingsTab:CreateSection("Locomozione & Input")
+SettingsTab:CreateInput({
+    Name = "Soglia HP % per Auto KiHeal (default 50)",
+    CurrentValue = tostring(math.floor(Cfg.KiHealHpThreshold * 100)),
+    PlaceholderText = "50",
+    RemoveTextAfterFocusLost = false,
+    Flag = "KiHealHpPct",
+    Callback = function(Text)
+        local n = tonumber(Text)
+        if n and n >= 10 and n <= 95 then Cfg.KiHealHpThreshold = n / 100 end
+    end,
+})
+
+SettingsTab:CreateSection("Alternanza & Movimento")
+
+SettingsTab:CreateToggle({
+    Name = "Passa ad Ascia quando DM scade (AXE_WINDOW)",
+    CurrentValue = Cfg.AlternationEnabled,
+    Flag = "AlternationEnabled",
+    Callback = function(Value) Cfg.AlternationEnabled = Value end,
+})
+
+SettingsTab:CreateToggle({
+    Name = "Consenti fallback se HUD nascosto",
+    CurrentValue = Cfg.AllowHiddenHudFallback,
+    Flag = "AllowHiddenHudFallback",
+    Callback = function(Value) Cfg.AllowHiddenHudFallback = Value end,
+})
 
 SettingsTab:CreateDropdown({
     Name = "Modalita' Spostamento",
@@ -2171,94 +3318,52 @@ SettingsTab:CreateDropdown({
     end,
 })
 
-SettingsTab:CreateToggle({
-    Name = "Usa LeftShift per Sprint Toggle",
-    CurrentValue = Cfg.SprintUseKeyToggle,
-    Flag = "SprintUseKeyToggle",
-    Callback = function(Value) Cfg.SprintUseKeyToggle = Value end,
-})
-
-SettingsTab:CreateToggle({
-    Name = "Dash contestuali in orbita",
-    CurrentValue = Cfg.CombatDashEnabled,
-    Flag = "CombatDashEnabled",
-    Callback = function(Value) Cfg.CombatDashEnabled = Value end,
-})
-
-SettingsTab:CreateToggle({
-    Name = "Leggi cooldown/stamina dalla UI",
-    CurrentValue = Cfg.UseRealTimeUI,
-    Flag = "UseRealTimeUI",
-    Callback = function(Value) Cfg.UseRealTimeUI = Value end,
-})
-
-SettingsTab:CreateToggle({
-    Name = "Includi FrostBreath",
-    CurrentValue = Cfg.IncludeFrostBreath,
-    Flag = "IncludeFrostBreath",
-    Callback = function(Value) Cfg.IncludeFrostBreath = Value end,
-})
-
-SettingsTab:CreateToggle({
-    Name = "Usa VirtualInputManager (M1)",
-    CurrentValue = Cfg.UseVirtualInputManager,
-    Flag = "UseVirtualInputManager",
-    Callback = function(Value) Cfg.UseVirtualInputManager = Value end,
-})
-
-SettingsTab:CreateToggle({
-    Name = "Usa VirtualUser (centro schermo)",
-    CurrentValue = Cfg.UseVirtualUser,
-    Flag = "UseVirtualUser",
-    Callback = function(Value) Cfg.UseVirtualUser = Value end,
-})
-
-SettingsTab:CreateToggle({
-    Name = "Usa mouse1click",
-    CurrentValue = Cfg.UseMouse1Click,
-    Flag = "UseMouse1Click",
-    Callback = function(Value) Cfg.UseMouse1Click = Value end,
-})
+SettingsTab:CreateToggle({ Name = "LeftShift Sprint Toggle", CurrentValue = Cfg.SprintUseKeyToggle, Flag = "SprintUseKeyToggle", Callback = function(V) Cfg.SprintUseKeyToggle = V end })
+SettingsTab:CreateToggle({ Name = "Dash in orbita", CurrentValue = Cfg.CombatDashEnabled, Flag = "CombatDashEnabled", Callback = function(V) Cfg.CombatDashEnabled = V end })
+SettingsTab:CreateToggle({ Name = "M1 Ascia: VirtualInputManager", CurrentValue = Cfg.UseVirtualInputManager, Flag = "UseVirtualInputManager", Callback = function(V) Cfg.UseVirtualInputManager = V end })
+SettingsTab:CreateToggle({ Name = "M1 Ascia: VirtualUser", CurrentValue = Cfg.UseVirtualUser, Flag = "UseVirtualUser", Callback = function(V) Cfg.UseVirtualUser = V end })
+SettingsTab:CreateToggle({ Name = "M1 Ascia: mouse1click", CurrentValue = Cfg.UseMouse1Click, Flag = "UseMouse1Click", Callback = function(V) Cfg.UseMouse1Click = V end })
 
 -- ---------------------------------------------------------------------
 -- Scheda DEBUG
 -- ---------------------------------------------------------------------
 DebugTab:CreateSection("Diagnostica Live")
 local DiagLabel  = DebugTab:CreateLabel("In attesa...")
-local DebugLabel = DebugTab:CreateLabel("Premi sotto per copiare log completi")
+local DebugLabel = DebugTab:CreateLabel("Premi sotto per copiare report")
 
 DebugTab:CreateButton({
-    Name = "Copia Diagnostica V6",
+    Name = "Copia Report Diagnostico V8",
     Callback = function()
-        local txt = scanNearby(300, true)
+        local txt = buildDiagReport()
         if type(setclipboard) == "function" then pcall(setclipboard, txt) end
         print(txt)
         DebugLabel:Set(txt)
-        toast("Debug", "Telemetria V6 copiata!")
+        toast("Debug", "Report V8 copiato!")
     end,
 })
 
--- Aggiornamento HUD (throttled a 0.25s)
+-- Aggiornamento HUD
 task.spawn(function()
     while State.Alive do
         safeRun("HUDUpdate", function()
+            local statusStr = State.LobbyRequirementMet and "OK (COMBATTIMENTO)" or "INSUFFICIENTE -> SERVER HOP"
+            LobbyLabel:Set(string.format("Lobby Lv 200: %d/%d | %s", State.Lv200Count, Cfg.MinLv200Players, statusStr))
+
             local mob, _, dist = TargetLockService.GetLocked()
             if mob then
                 local _, hp, mhp = getMobHealth(mob, true)
-                TargetLabel:Set(string.format("Primary: %s | %.0f/%.0f | d=%.1f | Lock=%s", mob.Name, hp, mhp, dist, tostring(State.LockActive)))
+                TargetLabel:Set(string.format("Krampus: %.0f/%.0f | d=%.1f | Lock=%s", hp, mhp, dist, tostring(State.LockActive)))
             else
-                local baseTxt = State.PrimaryBaseName ~= "" and (" (" .. State.PrimaryBaseName .. ")") or ""
-                local hudTxt = State.UI.RespawnText and (" | HUD: " .. State.UI.RespawnText) or ""
-                TargetLabel:Set("Primary: nessuno" .. baseTxt .. hudTxt)
+                TargetLabel:Set("Krampus: non presente | " .. State.MovePhase)
             end
 
             ResourceLabel:Set(Diag.Summary())
 
             local avg = (State.KillCount > 0 and State.TotalFightDur > 0) and (State.TotalFightDur / State.KillCount) or nil
-            StatsLabel:Set(string.format("Kill: %d | Ultimo: %s | Media: %s | Migliore: %s",
-                State.KillCount, fmtDur(State.LastFightDur), fmtDur(avg), fmtDur(State.BestFightDur)))
+            StatsLabel:Set(string.format("Kill: %d | Ultimo: %s | Media: %s | Migliore: %s | KiHeal: %d",
+                State.KillCount, fmtDur(State.LastFightDur), fmtDur(avg), fmtDur(State.BestFightDur), State.KiHeal.Count))
 
-            DiagLabel:Set(Diag.Summary() .. " | Hold=" .. State.MoveHold .. " | Sprint=" .. tostring(State.SprintToggle))
+            DiagLabel:Set(Diag.Summary() .. " | Threat=" .. (State.ThreatReason ~= "" and State.ThreatReason or "none"))
         end)
         task.wait(0.25)
     end
@@ -2267,27 +3372,43 @@ end)
 pcall(function() Rayfield:LoadConfiguration() end)
 State.Ready = true
 
+-- Auto-avvio automatico dopo un Server Hop o se __KrampusAutoResume e' attivo
+if State.ResumeAfterHopFlag or GENV.__KrampusAutoResume then
+    State.ResumeAfterHopFlag = false
+    GENV.__KrampusAutoResume = nil
+    WaypointStore.SaveToDisk()
+    task.spawn(function()
+        task.wait(1.5)
+        if State.Alive and State.Toggles["MasterToggle"] then
+            pcall(function() State.Toggles["MasterToggle"]:Set(true) end)
+        end
+    end)
+end
+
 GENV.__AutoArma = {
     Stop = function()
         State.Alive = false
+        State.MasterActive = false
+        State.Hop.Active = false
         State.DmLease.AutoEnabled = false
-        for key in pairs(State.Running) do
-            State.Running[key] = (State.Running[key] or 0) + 1
-        end
-        for _, c in pairs(State.Conns) do
-            pcall(function() c:Disconnect() end)
-        end
+        AxeController.SetEnabled(false)
+        for key in pairs(State.Running) do State.Running[key] = (State.Running[key] or 0) + 1 end
+        for _, c in pairs(State.Conns) do pcall(function() c:Disconnect() end) end
+        for _, c in pairs(State.VfxWatchConns) do pcall(function() c:Disconnect() end) end
         table.clear(State.Conns)
+        table.clear(State.VfxWatchConns)
         pcall(function() RunService:UnbindFromRenderStep(VISUAL_LOCK_BIND) end)
         pcall(function() RunService:UnbindFromRenderStep(INPUT_HOLD_BIND) end)
         TargetLockService.ExecuteTeardown("EXPLICIT_STOP", false)
-        for _, tog in pairs(State.Toggles) do
-            pcall(function() tog:Set(false) end)
-        end
+        for _, tog in pairs(State.Toggles) do pcall(function() tog:Set(false) end) end
         pcall(function() Rayfield:Destroy() end)
     end,
 }
 
+LobbyInspector.Scan()
 Diag.Log("READY")
-print("[Ascendia V6] Caricato correttamente.")
-toast("Ascendia V6", "Engine V6 pronto! (DM Lease + Organic Motion)")
+print("[Krampus V8] Caricato correttamente.")
+toast("Krampus V8", "Pronto! Controllo Lv200: " .. State.Lv200Count .. "/" .. Cfg.MinLv200Players)
+```
+
+---
