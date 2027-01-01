@@ -3346,4 +3346,3 @@ App.LobbyInspector.Scan()
 App.Diag.Log("READY")
 print("[Krampus V12] Caricato correttamente.")
 toast("Krampus V12", "Pronto! Target: WinterKing | Tot player: " .. #Players:GetPlayers())
-```
