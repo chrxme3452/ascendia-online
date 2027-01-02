@@ -1,0 +1,1768 @@
+-- =====================================================================
+--  ASCENDIA ONLINE - KRAMPUS (WinterKing) AFK ENGINE V14 (FINALE)
+--  * Movement full diretto su Krampus (no orbita, no dash, no hop/waypoint)
+--  * Solo Ascia (Equip + Full M1) + Auto KiHeal (nessuna skill che drena stamina)
+--  * Lettura HP multi-sorgente (Humanoid + Attributi + Status + HUD HealthBar)
+-- =====================================================================
+
+if not game:IsLoaded() then
+    game.Loaded:Wait()
+end
+
+local Players = game:GetService("Players")
+while not Players.LocalPlayer do
+    task.wait()
+end
+
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService        = game:GetService("RunService")
+local UserInputService  = game:GetService("UserInputService")
+local Lighting          = game:GetService("Lighting")
+local StarterGui        = game:GetService("StarterGui")
+local LocalPlayer       = Players.LocalPlayer
+
+local VirtualUser = nil
+pcall(function() VirtualUser = game:GetService("VirtualUser") end)
+
+local VirtualInputManager = nil
+pcall(function() VirtualInputManager = game:GetService("VirtualInputManager") end)
+
+local MOVE_RENDER_BIND = "AscendiaV14KrampusMove"
+local CAM_RENDER_BIND  = "AscendiaV14KrampusCam"
+
+local function notifyFallback(title, text)
+    pcall(function()
+        StarterGui:SetCore("SendNotification", { Title = title, Text = text, Duration = 6 })
+    end)
+end
+
+-- ---------------------------------------------------------------------
+-- Istanza unica + Janitor
+-- ---------------------------------------------------------------------
+local GENV = (type(getgenv) == "function" and getgenv()) or _G
+local Alive = true
+local Janitor = {}
+
+local function trackConn(conn)
+    if conn then
+        table.insert(Janitor, conn)
+    end
+    return conn
+end
+
+do
+    local prev = GENV.__KrampusV14 or GENV.__KrampusV13 or GENV.__AutoArma
+    if type(prev) == "table" and type(prev.Stop) == "function" then
+        pcall(prev.Stop)
+    end
+    GENV.__KrampusV14 = nil
+    GENV.__KrampusV13 = nil
+    GENV.__AutoArma = nil
+    pcall(function() RunService:UnbindFromRenderStep(MOVE_RENDER_BIND) end)
+    pcall(function() RunService:UnbindFromRenderStep(CAM_RENDER_BIND) end)
+end
+
+-- ---------------------------------------------------------------------
+-- Caricamento Rayfield con verifica compilazione
+-- ---------------------------------------------------------------------
+local Rayfield = nil
+do
+    local lastErr = "nessun tentativo"
+    for _, url in ipairs({
+        "https://sirius.menu/rayfield",
+        "https://raw.githubusercontent.com/SiriusSoftwareLtd/Rayfield/main/source.lua",
+        "https://raw.githubusercontent.com/shlexware/Rayfield/main/source",
+    }) do
+        local ok, res = pcall(function()
+            local body = game:HttpGet(url)
+            if type(body) ~= "string" or #body < 100 then
+                error("risposta HTTP vuota o troppo corta", 0)
+            end
+            local chunk, compileErr = loadstring(body)
+            if type(chunk) ~= "function" then
+                error("compilazione fallita: " .. tostring(compileErr), 0)
+            end
+            return chunk()
+        end)
+        if ok and type(res) == "table" and type(res.CreateWindow) == "function" then
+            Rayfield = res
+            break
+        end
+        lastErr = url .. " -> " .. tostring(res)
+        warn("[Krampus V14] Rayfield fallito: " .. lastErr)
+    end
+    if not Rayfield then
+        notifyFallback("Krampus V14 Errore", "Impossibile caricare Rayfield: " .. lastErr)
+        return
+    end
+end
+
+local HAS_FS = (type(writefile) == "function" and type(readfile) == "function" and type(isfolder) == "function" and type(makefolder) == "function")
+local function createWindow(saveCfg)
+    return Rayfield:CreateWindow({
+        Name = "Ascendia - Krampus V14",
+        LoadingTitle = "Krampus Engine V14",
+        LoadingSubtitle = "Full Diretto + Ascia + KiHeal",
+        ConfigurationSaving = {
+            Enabled = saveCfg,
+            FolderName = "RayConfig",
+            FileName = "AscendiaKrampusV14",
+        },
+        Discord = { Enabled = false },
+        KeySystem = false,
+    })
+end
+
+local okWin, Window = pcall(createWindow, HAS_FS)
+if not okWin or not Window then
+    okWin, Window = pcall(createWindow, false)
+end
+if not okWin or not Window then
+    notifyFallback("Krampus V14 Errore", "Errore finestra Rayfield: " .. tostring(Window))
+    return
+end
+
+local MainTab   = Window:CreateTab("Krampus AFK", 4483362458)
+local CombatTab = Window:CreateTab("Impostazioni", 4483362458)
+local ExtraTab  = Window:CreateTab("Extra", 4483362458)
+local DebugTab  = Window:CreateTab("Debug", 4483362458)
+
+-- =====================================================================
+-- CONFIGURAZIONE, BYTE BUFFER & STATO
+-- =====================================================================
+local Cfg = {
+    TargetAliases = { "winterking", "winter_king", "winter king", "krampus" },
+    MaxSearchDistance = 3000,
+    DiscoveryFallbackInterval = 0.40,
+
+    -- Movement: Full diretto verso Krampus (no orbita)
+    MeleeStopPad = 2.2,          -- Si ferma a TargetRadius + 2.2 studs per colpire pieno
+    SprintStartDist = 7.0,       -- Attiva Sprint subito oltre 7 studs
+    SprintMinStamina = 0.12,     -- Conserva un minimo di stamina per sicurezza
+    SprintHoldWithShift = true,
+    UseKeyHoldMode = false,      -- false = Humanoid:Move su RenderStepped+Stepped; true = WASD VIM
+    MoveKeyDebounceSec = 0.06,
+    ExtraWalkSpeed = 0,          -- 0 = usa velocita' nativa di corsa del gioco; >0 forza WalkSpeed se consentito
+    TurnResponsiveness = 40,
+    ObstacleCheckDist = 4.2,
+    StuckJumpSec = 0.35,
+
+    -- Camera Lock (opzionale)
+    VisualLockEnabled = false,
+    VisualLockSmooth = 14.0,
+
+    -- KiHeal (unica abilita' attiva)
+    KiHealEnabled = false,
+    KiHealHpThreshold = 0.55,    -- Lancia KiHeal appena HP scende sotto questa soglia
+    KiHealCooldownSec = 8.0,
+    KiHealDebounceSec = 1.0,
+    KiHealPauseAttackSec = 0.75, -- Pausa M1 per non interrompere KiHeal sul server
+    KiHealUseClickFallback = false,
+
+    -- Ascia (Equip + Full Attack)
+    AxeEnabled = false,
+    AxeEquipRetrySec = 0.45,
+    AxeUseForcePacket = false,
+    AxeUseSlotKeyFallback = false,
+    AxeSlotKey = "One",
+    AxeAttackInterval = 0.11,
+    AxeRangePad = 9.5,
+    UseVirtualInputManager = true,
+    UseVirtualUser = true,
+    UseMouse1Click = false,
+
+    -- Fine combattimento
+    DeadChecksRequired = 3,
+    DespawnConfirmSec = 1.10,
+}
+
+local BYTES = {
+    Equip = {
+        209, 3, 0, 64, 7, 82, 101, 113, 117, 101, 115, 116,
+        64, 10, 69, 113, 117, 105, 112, 76, 111, 103, 105, 99,
+        64, 5, 70, 111, 114, 99, 101, 48, 0, 64, 5, 69, 113,
+        117, 105, 112, 48, 1,
+    },
+    EquipForce = {
+        209, 3, 0, 64, 7, 82, 101, 113, 117, 101, 115, 116,
+        64, 10, 69, 113, 117, 105, 112, 76, 111, 103, 105, 99,
+        64, 5, 70, 111, 114, 99, 101, 48, 1, 64, 5, 69, 113,
+        117, 105, 112, 48, 1,
+    },
+    KiHeal = {
+        209, 2, 0, 64, 6, 65, 99, 116, 105, 111, 110,
+        64, 4, 67, 97, 115, 116, 64, 5, 83, 107, 105, 108, 108,
+        64, 6, 75, 105, 72, 101, 97, 108,
+    },
+    SprintOn  = { 209, 1, 0, 64, 9, 115, 112, 114, 105, 110, 116, 105, 110, 103, 48, 1 },
+    SprintOff = { 209, 1, 0, 64, 9, 115, 112, 114, 105, 110, 116, 105, 110, 103, 48, 0 },
+}
+
+local State = {
+    Ready = false,
+    MasterBusy = false,
+    MasterActive = false,
+    Running = {},
+    Toggles = {},
+    Conns = {},
+
+    -- Target Lock
+    LockedTarget = nil,
+    LockedRoot = nil,
+    LockedHum = nil,
+    TargetRadius = 3.5,
+    TargetConns = {},
+    DeadCheckStreak = 0,
+    MissingSince = 0,
+    LastDiscoveryAt = 0,
+    MobFolder = nil,
+    TeardownInProgress = false,
+
+    -- Ascia
+    AxeEquippedConfirmed = false,
+    EquipInFlight = false,
+    EquipInFlightUntil = 0,
+    LastEquipAttemptAt = 0,
+    ComboHits = 0,
+    ComboTarget = 6,
+    NextAttackAt = 0,
+    CastLockUntil = 0,
+
+    -- KiHeal
+    LastKiHealAt = 0,
+    KiHealNextReadyAt = 0,
+    KiHealInFlight = false,
+    KiHealInFlightUntil = 0,
+    KiHealCount = 0,
+    KiHealLastResult = "nessuno",
+
+    -- UI & Risorse
+    UI = {
+        LastScanAt = 0,
+        StaminaFill = nil,
+        StaminaBg = nil,
+        HealthBar = nil,
+        HealthFill = nil,
+        HealthText = nil,
+        KiHealSlot = nil,
+        HpRatio = 1,
+        HpSource = "Hum",
+        HpDebugStr = "Hum=100%",
+        StaminaRatio = 1,
+        KiHealOnCd = false,
+        KiHealCdLeft = 0,
+    },
+
+    -- Movement (Solo Corsa Diretta)
+    MoveEnabled = false,
+    MovePhase = "IDLE",
+    MoveBlockReason = nil,
+    WalkSpeed = 16,
+    ActualSpeed = 0,
+    DesiredMoveVec = Vector3.zero,
+    AvoidSide = 1,
+    StuckTimer = 0,
+    ManualOverrideUntil = 0,
+
+    SprintActive = false,
+    SprintShiftHeld = false,
+    SprintInFlightUntil = 0,
+
+    MoveHold = "NONE",
+    HeldKeys = { W = false, A = false, S = false, D = false },
+    WantKeys = { W = false, A = false, S = false, D = false },
+    LastMoveEdgeAt = 0,
+
+    -- Camera & Stats
+    LockActive = false,
+    KillCount = 0,
+    TargetSpawnAt = 0,
+    LastFightDur = nil,
+    BestFightDur = nil,
+    TotalFightDur = 0,
+    DiagHistory = {},
+}
+
+-- ---------------------------------------------------------------------
+-- Helpers base
+-- ---------------------------------------------------------------------
+local function toast(title, content)
+    pcall(function() Rayfield:Notify({ Title = title, Content = content, Duration = 4 }) end)
+end
+
+local function safeSetLabel(lbl, txt)
+    if lbl and type(lbl.Set) == "function" then
+        pcall(function() lbl:Set(txt) end)
+    end
+end
+
+local function randRange(a, b)
+    if b <= a then return a end
+    return a + math.random() * (b - a)
+end
+
+local function trim(s)
+    return (string.match(tostring(s or ""), "^%s*(.-)%s*$")) or ""
+end
+
+local function fmtDur(sec)
+    if not sec then return "-" end
+    if sec >= 60 then return string.format("%dm %02ds", math.floor(sec / 60), math.floor(sec % 60)) end
+    return string.format("%.1fs", sec)
+end
+
+local function safeRun(tag, fn)
+    local ok, err = xpcall(fn, debug.traceback)
+    if not ok then
+        warn("[Krampus V14][" .. tostring(tag) .. "] " .. tostring(err))
+    end
+    return ok
+end
+
+local function diagLog(code, detail)
+    local line = string.format(
+        "[%.2f] %s | move=%s(spd=%.1f) | hp=%.0f%%(%s) st=%.0f%% | %s",
+        os.clock(), tostring(code), State.MovePhase, State.ActualSpeed,
+        State.UI.HpRatio * 100, State.UI.HpSource, State.UI.StaminaRatio * 100,
+        detail and tostring(detail) or ""
+    )
+    table.insert(State.DiagHistory, line)
+    if #State.DiagHistory > 80 then
+        table.remove(State.DiagHistory, 1)
+    end
+end
+
+local function getCharacter()
+    local alive = workspace:FindFirstChild("Alive")
+    if alive then
+        local plrs = alive:FindFirstChild("Players")
+        local c1 = (plrs and plrs:FindFirstChild(LocalPlayer.Name)) or alive:FindFirstChild(LocalPlayer.Name)
+        if c1 then return c1 end
+    end
+    local chars = workspace:FindFirstChild("Characters")
+    if chars then
+        local c2 = chars:FindFirstChild(LocalPlayer.Name)
+        if c2 then return c2 end
+    end
+    return LocalPlayer.Character
+end
+
+local function getRoot()
+    local char = getCharacter()
+    if not char then return nil end
+    local r = char:FindFirstChild("HumanoidRootPart")
+        or (char:IsA("Model") and char.PrimaryPart)
+        or char:FindFirstChild("UpperTorso")
+        or char:FindFirstChild("Torso")
+    return (r and r:IsA("BasePart")) and r or nil
+end
+
+local function getHumanoid()
+    local char = getCharacter()
+    return char and char:FindFirstChildOfClass("Humanoid") or nil
+end
+
+local function isPlayerAlive()
+    local hum, hrp = getHumanoid(), getRoot()
+    return hum ~= nil and hrp ~= nil and hum.Health > 0 and hum:GetState() ~= Enum.HumanoidStateType.Dead
+end
+
+local function getMobRoot(mob)
+    if not mob or not mob.Parent then return nil end
+    local r = mob:FindFirstChild("HumanoidRootPart")
+        or (mob:IsA("Model") and mob.PrimaryPart)
+        or mob:FindFirstChild("UpperTorso")
+        or mob:FindFirstChild("Torso")
+        or mob:FindFirstChildWhichIsA("BasePart")
+    return (r and r:IsA("BasePart")) and r or nil
+end
+
+local function getMobHealth(mob)
+    if not mob or not mob.Parent then return false, 0, 0 end
+
+    local attrHp, attrMax = nil, nil
+    for k, v in pairs(mob:GetAttributes()) do
+        if type(v) == "number" then
+            local kl = string.lower(tostring(k))
+            if kl == "hp" or kl == "health" or kl == "currenthp" or kl == "currenthealth" then
+                attrHp = v
+            elseif kl == "maxhp" or kl == "maxhealth" then
+                attrMax = v
+            end
+        end
+    end
+
+    local hum = mob:FindFirstChildOfClass("Humanoid")
+    if hum then
+        local st = hum:GetState()
+        local humAlive = (st ~= Enum.HumanoidStateType.Dead and hum.Health > 0)
+        if type(attrHp) == "number" then
+            local mhp = (type(attrMax) == "number" and attrMax > 0) and attrMax or math.max(hum.MaxHealth, attrHp)
+            if attrHp > 0 then return true, attrHp, mhp end
+            if not humAlive then return false, 0, mhp end
+        end
+        return humAlive, hum.Health, hum.MaxHealth
+    end
+
+    if type(attrHp) == "number" then
+        return attrHp > 0, attrHp, (type(attrMax) == "number" and attrMax or attrHp)
+    end
+    return false, 0, 0
+end
+
+local function isServerSuccess(res)
+    if res == false then return false end
+    if type(res) == "table" then
+        if res.Success == false or res.Ok == false or res.success == false or res.ok == false then
+            return false
+        end
+    end
+    return true
+end
+
+-- =====================================================================
+-- [1] NET TRANSPORT
+-- =====================================================================
+local Net = {}
+do
+    local STATIC_BUFFERS = {}
+    local function buildBuffer(prefix)
+        if type(buffer) ~= "table" or type(buffer.create) ~= "function" then return nil end
+        local b = buffer.create(#prefix)
+        for i = 1, #prefix do
+            buffer.writeu8(b, i - 1, prefix[i])
+        end
+        return b
+    end
+
+    for k, arr in pairs(BYTES) do
+        STATIC_BUFFERS[k] = buildBuffer(arr)
+    end
+
+    function Net.GetRemote(name)
+        local folder = ReplicatedStorage:FindFirstChild("NetRayRemotes")
+        return folder and folder:FindFirstChild(name) or nil
+    end
+
+    function Net.InvokeStaticAsync(remoteName, staticKey, onDone)
+        local rem = Net.GetRemote(remoteName)
+        local buf = STATIC_BUFFERS[staticKey]
+        if not rem or not buf then
+            if onDone then pcall(onDone, false, "REMOTE_OR_BUFFER_MISSING") end
+            return false
+        end
+        task.spawn(function()
+            local ok, res = pcall(function()
+                return rem:InvokeServer(buf)
+            end)
+            if onDone then
+                pcall(onDone, ok, res)
+            end
+        end)
+        return true
+    end
+end
+
+-- =====================================================================
+-- [2] UI & HP READER (MULTI-SORGENTE PER KIHEAL REALE IN FIGHT)
+-- =====================================================================
+local UIReader = {}
+do
+    local function isGuiVisible(gui)
+        local node = gui
+        while node and not node:IsA("LayerCollector") do
+            if node:IsA("GuiObject") and not node.Visible then return false end
+            node = node.Parent
+        end
+        return node ~= nil and node.Enabled
+    end
+
+    local function findHealthBarInRoot(rootObj)
+        if not rootObj then return nil, nil, nil end
+        for _, child in ipairs(rootObj:GetDescendants()) do
+            if child:IsA("GuiObject") then
+                local nl = string.lower(child.Name)
+                if (string.find(nl, "health", 1, true) or string.find(nl, "hp", 1, true))
+                    and not string.find(nl, "stamina", 1, true)
+                    and not string.find(nl, "shield", 1, true)
+                    and not string.find(nl, "boss", 1, true)
+                    and not string.find(nl, "enemy", 1, true)
+                    and not string.find(nl, "mob", 1, true)
+                then
+                    local fill = child:FindFirstChild("Fill")
+                        or child:FindFirstChild("Bar")
+                        or child:FindFirstChildWhichIsA("Frame")
+                        or child:FindFirstChildWhichIsA("ImageLabel")
+                    local txt = child:FindFirstChildWhichIsA("TextLabel", true)
+                    if (fill and fill:IsA("GuiObject")) or txt then
+                        return child, (fill and fill:IsA("GuiObject")) and fill or nil, txt
+                    end
+                end
+            end
+        end
+        return nil, nil, nil
+    end
+
+    function UIReader.Discover()
+        local pg = LocalPlayer:FindFirstChild("PlayerGui")
+        if not pg then return end
+        local ui = State.UI
+
+        local sb = pg:FindFirstChild("SkillBar")
+        local row = sb and sb:FindFirstChild("Row")
+        if row and not (ui.KiHealSlot and ui.KiHealSlot.Parent) then
+            local kh = row:FindFirstChild("KiHeal")
+            if kh then ui.KiHealSlot = kh end
+        end
+
+        local hud = pg:FindFirstChild("HUD")
+        local root = (hud and hud:FindFirstChild("Root")) or hud
+        if root then
+            if not (ui.StaminaFill and ui.StaminaFill.Parent and ui.StaminaBg and ui.StaminaBg.Parent) then
+                local sBar = root:FindFirstChild("StaminaBar")
+                if sBar then
+                    local bestFill = sBar:FindFirstChild("Fill") or sBar:FindFirstChildWhichIsA("Frame") or sBar:FindFirstChildWhichIsA("ImageLabel")
+                    if bestFill and bestFill:IsA("GuiObject") then
+                        ui.StaminaFill = bestFill
+                        ui.StaminaBg = sBar
+                    end
+                end
+            end
+            if not (ui.HealthBar and ui.HealthBar.Parent) then
+                local hb, hf, ht = findHealthBarInRoot(root)
+                if hb then
+                    ui.HealthBar = hb
+                    ui.HealthFill = hf
+                    ui.HealthText = ht
+                    diagLog("UI_HEALTHBAR_FOUND", hb:GetFullName())
+                end
+            end
+        end
+    end
+
+    local function readAttrHpRatio(char)
+        if not char then return nil end
+        local curV, maxV = nil, nil
+        for k, v in pairs(char:GetAttributes()) do
+            if type(v) == "number" then
+                local kl = string.lower(tostring(k))
+                if kl == "hp" or kl == "health" or kl == "currenthp" or kl == "currenthealth" then
+                    curV = v
+                elseif kl == "maxhp" or kl == "maxhealth" then
+                    maxV = v
+                end
+            end
+        end
+        if curV ~= nil and maxV ~= nil and maxV > 0 then
+            return math.clamp(curV / maxV, 0, 1)
+        end
+        return nil
+    end
+
+    local function readValueHpRatio(char)
+        if not char then return nil end
+        local containers = { char, char:FindFirstChild("Status"), LocalPlayer, LocalPlayer:FindFirstChild("Status") }
+        for _, cont in ipairs(containers) do
+            if cont then
+                local curObj = cont:FindFirstChild("HP") or cont:FindFirstChild("Health") or cont:FindFirstChild("CurrentHP") or cont:FindFirstChild("CurrentHealth")
+                local maxObj = cont:FindFirstChild("MaxHP") or cont:FindFirstChild("MaxHealth")
+                if curObj and maxObj and (curObj:IsA("NumberValue") or curObj:IsA("IntValue")) and (maxObj:IsA("NumberValue") or maxObj:IsA("IntValue")) then
+                    if maxObj.Value > 0 then
+                        return math.clamp(curObj.Value / maxObj.Value, 0, 1)
+                    end
+                end
+            end
+        end
+        return nil
+    end
+
+    local function readHudHpRatio()
+        local ui = State.UI
+        if ui.HealthText and ui.HealthText.Parent and isGuiVisible(ui.HealthText) then
+            local curStr, maxStr = string.match(ui.HealthText.Text or "", "([%d%.]+)%s*/%s*([%d%.]+)")
+            local curN, maxN = tonumber(curStr), tonumber(maxStr)
+            if curN and maxN and maxN > 0 then
+                return math.clamp(curN / maxN, 0, 1), "HudText"
+            end
+        end
+        local bar, fill = ui.HealthBar, ui.HealthFill
+        if bar and fill and bar.Parent and fill.Parent and isGuiVisible(bar) and bar.AbsoluteSize.X > 20 then
+            local ratio = math.clamp(fill.AbsoluteSize.X / bar.AbsoluteSize.X, 0, 1)
+            -- Evita falsi 0 se la UI non e' ancora popolata o si usa UIScale/Size diverso
+            if ratio > 0.01 then
+                return ratio, "HudBar"
+            end
+        end
+        return nil, nil
+    end
+
+    local function readSlotCooldownStrict(slot)
+        if not slot or not slot.Parent or not isGuiVisible(slot) then return false, 0 end
+        local foundCd, cdSec = false, 0
+        for _, d in ipairs(slot:GetDescendants()) do
+            if d:IsA("TextLabel") and d.Visible and d.TextTransparency < 0.85 then
+                local nl = string.lower(d.Name)
+                -- Ignora esplicitamente etichette di tasti o costi
+                if not string.find(nl, "key", 1, true) and not string.find(nl, "bind", 1, true) and not string.find(nl, "cost", 1, true) then
+                    local t = trim(d.Text)
+                    local n = tonumber(string.match(t, "^(%d+%.?%d*)s?$"))
+                    if n and n > 0 and n < 120 then
+                        local col = d.TextColor3
+                        local isCdNamed = string.find(nl, "cd", 1, true) or string.find(nl, "cool", 1, true) or string.find(nl, "timer", 1, true)
+                        local isRed = (col.R > 0.60 and col.G < 0.45 and col.B < 0.45)
+                        local hasDotOrS = (string.find(t, ".", 1, true) ~= nil) or (string.sub(t, -1) == "s")
+                        if isCdNamed or isRed or hasDotOrS then
+                            foundCd = true
+                            cdSec = math.max(cdSec, n)
+                        end
+                    end
+                end
+            end
+        end
+        return foundCd, cdSec
+    end
+
+    function UIReader.Tick()
+        local now = os.clock()
+        if (now - State.UI.LastScanAt) >= 2.0 then
+            State.UI.LastScanAt = now
+            UIReader.Discover()
+        end
+
+        local char = getCharacter()
+        local hum = getHumanoid()
+
+        local humRatio = (hum and hum.MaxHealth > 0) and math.clamp(hum.Health / hum.MaxHealth, 0, 1) or 1
+        local attrRatio = readAttrHpRatio(char)
+        local valRatio = readValueHpRatio(char)
+        local hudRatio, hudTag = readHudHpRatio()
+
+        -- Scegli la sorgente HP reale piu' bassa (se Humanoid resta 100% ma Attr/Value/HUD scende)
+        local bestRatio = humRatio
+        local bestSrc = "Hum"
+
+        if attrRatio ~= nil and (attrRatio < bestRatio or humRatio >= 0.999) then
+            bestRatio = attrRatio
+            bestSrc = "Attr"
+        end
+        if valRatio ~= nil and valRatio < bestRatio then
+            bestRatio = valRatio
+            bestSrc = "Val"
+        end
+        if hudRatio ~= nil and hudRatio < bestRatio then
+            bestRatio = hudRatio
+            bestSrc = hudTag or "Hud"
+        end
+
+        State.UI.HpRatio = bestRatio
+        State.UI.HpSource = bestSrc
+        State.UI.HpDebugStr = string.format("Hum=%.0f%% Attr=%s Val=%s Hud=%s",
+            humRatio * 100,
+            attrRatio and string.format("%.0f%%", attrRatio * 100) or "-",
+            valRatio and string.format("%.0f%%", valRatio * 100) or "-",
+            hudRatio and string.format("%.0f%%", hudRatio * 100) or "-"
+        )
+
+        -- Stamina
+        local fill, bg = State.UI.StaminaFill, State.UI.StaminaBg
+        if fill and bg and fill.Parent and bg.Parent and bg.AbsoluteSize.X > 10 then
+            State.UI.StaminaRatio = math.clamp(fill.AbsoluteSize.X / bg.AbsoluteSize.X, 0, 1)
+        else
+            State.UI.StaminaRatio = 1
+        end
+
+        local khCd, khSec = readSlotCooldownStrict(State.UI.KiHealSlot)
+        State.UI.KiHealOnCd = khCd
+        State.UI.KiHealCdLeft = khSec
+        if khCd and khSec > 0 then
+            State.KiHealNextReadyAt = math.max(State.KiHealNextReadyAt, now + khSec + 0.08)
+        end
+    end
+end
+
+-- =====================================================================
+-- [3] MOVEMENT ENGINE (SOLO FULL DIRETTO VERSO KRAMPUS + SPRINT)
+-- =====================================================================
+local Movement = {}
+do
+    local BLOCKED_STATES = {
+        [Enum.HumanoidStateType.Dead] = true,
+        [Enum.HumanoidStateType.Physics] = true,
+        [Enum.HumanoidStateType.Ragdoll] = true,
+        [Enum.HumanoidStateType.Seated] = true,
+        [Enum.HumanoidStateType.PlatformStanding] = true,
+        [Enum.HumanoidStateType.FallingDown] = true,
+    }
+    local KEY_CODES = { W = Enum.KeyCode.W, A = Enum.KeyCode.A, S = Enum.KeyCode.S, D = Enum.KeyCode.D }
+    local KEY_ORDER = { "W", "A", "S", "D" }
+
+    local obsRayParams = RaycastParams.new()
+    obsRayParams.FilterType = Enum.RaycastFilterType.Exclude
+    obsRayParams.IgnoreWater = true
+
+    local function isManualMoveHeld()
+        if UserInputService:GetFocusedTextBox() then return false end
+        return UserInputService:IsKeyDown(Enum.KeyCode.W)
+            or UserInputService:IsKeyDown(Enum.KeyCode.A)
+            or UserInputService:IsKeyDown(Enum.KeyCode.S)
+            or UserInputService:IsKeyDown(Enum.KeyCode.D)
+    end
+
+    local function sendKeyEdge(keyName, isDown)
+        if not VirtualInputManager then return false end
+        local kc = KEY_CODES[keyName]
+        return kc and pcall(function() VirtualInputManager:SendKeyEvent(isDown, kc, false, game) end) or false
+    end
+
+    local function setShiftHeld(down)
+        if State.SprintShiftHeld == down then return end
+        State.SprintShiftHeld = down
+        if Cfg.SprintHoldWithShift and VirtualInputManager and not UserInputService:GetFocusedTextBox() then
+            pcall(function() VirtualInputManager:SendKeyEvent(down, Enum.KeyCode.LeftShift, false, game) end)
+        end
+    end
+
+    local function setSprintState(active)
+        if State.SprintActive == active then return end
+        State.SprintActive = active
+        setShiftHeld(active)
+        local now = os.clock()
+        if now >= State.SprintInFlightUntil then
+            State.SprintInFlightUntil = now + 0.30
+            Net.InvokeStaticAsync("Sprint_RF", active and "SprintOn" or "SprintOff", function()
+                State.SprintInFlightUntil = 0
+            end)
+        end
+    end
+
+    local function clearYawAlign(root)
+        if not root then return end
+        local a = root:FindFirstChild("KrampusYawAlign")
+        if a then a:Destroy() end
+        local att = root:FindFirstChild("KrampusYawAtt")
+        if att then att:Destroy() end
+    end
+
+    local function applyFacingAlign(hrp, hum, lookPos, active)
+        if not active or not lookPos then
+            hum.AutoRotate = true
+            local a = hrp:FindFirstChild("KrampusYawAlign")
+            if a and a:IsA("AlignOrientation") then a.Enabled = false end
+            return
+        end
+        local flat = Vector3.new(lookPos.X - hrp.Position.X, 0, lookPos.Z - hrp.Position.Z)
+        if flat.Magnitude < 0.6 then return end
+
+        hum.AutoRotate = false
+        local att = hrp:FindFirstChild("KrampusYawAtt")
+        if not (att and att:IsA("Attachment")) then
+            att = Instance.new("Attachment")
+            att.Name = "KrampusYawAtt"
+            att.Parent = hrp
+        end
+        local align = hrp:FindFirstChild("KrampusYawAlign")
+        if not (align and align:IsA("AlignOrientation")) then
+            align = Instance.new("AlignOrientation")
+            align.Name = "KrampusYawAlign"
+            align.Mode = Enum.OrientationAlignmentMode.OneAttachment
+            align.Attachment0 = att
+            align.RigidityEnabled = false
+            align.MaxTorque = 28000
+            align.Parent = hrp
+        end
+        align.Responsiveness = Cfg.TurnResponsiveness
+        align.CFrame = CFrame.lookAt(Vector3.zero, flat.Unit)
+        align.Enabled = true
+    end
+
+    local function checkPhysicalState(char, hum, hrp)
+        if not char or not hum or not hrp then return false, "MISSING_ROOT_OR_HUM" end
+        local st = hum:GetState()
+        if hum.Health <= 0 or st == Enum.HumanoidStateType.Dead then return false, "DEAD" end
+        if hrp.Anchored then return false, "ROOT_ANCHORED" end
+        if hum.PlatformStand or hum.Sit or BLOCKED_STATES[st] then return false, "HUM_STATE_" .. st.Name end
+        State.WalkSpeed = hum.WalkSpeed
+        if hum.WalkSpeed <= 0.1 then return false, "WALKSPEED_ZERO" end
+        for _, attr in ipairs({ "Stunned", "ActionLock", "NoMove", "Freeze" }) do
+            if char:GetAttribute(attr) == true then return false, "ATTR_" .. attr end
+        end
+        return true, nil
+    end
+
+    local function avoidStaticWall(hrp, char, mob, wantDir)
+        if wantDir.Magnitude < 0.05 then return wantDir end
+        local filter = { char }
+        if mob then table.insert(filter, mob) end
+        obsRayParams.FilterDescendantsInstances = filter
+
+        local origin = hrp.Position + Vector3.new(0, 1.8, 0)
+        local hit = workspace:Raycast(origin, wantDir.Unit * Cfg.ObstacleCheckDist, obsRayParams)
+        if not (hit and hit.Instance and hit.Instance.CanCollide and hit.Instance.Anchored) then
+            return wantDir
+        end
+
+        local n = Vector3.new(hit.Normal.X, 0, hit.Normal.Z)
+        if n.Magnitude < 0.1 then return wantDir end
+        n = n.Unit
+        local slide = wantDir - n * wantDir:Dot(n)
+        if slide.Magnitude > 0.2 then
+            return slide.Unit
+        end
+        return Vector3.new(-wantDir.Z, 0, wantDir.X).Unit * State.AvoidSide
+    end
+
+    function Movement.ReleaseAll()
+        State.DesiredMoveVec = Vector3.zero
+        for i = 1, 4 do
+            local k = KEY_ORDER[i]
+            if State.HeldKeys[k] then
+                State.HeldKeys[k] = false
+                sendKeyEdge(k, false)
+            end
+        end
+        if State.MoveHold ~= "NONE" then
+            State.MoveHold = "NONE"
+            local hum = getHumanoid()
+            if hum then hum:Move(Vector3.zero, false) end
+        end
+        setSprintState(false)
+        local hrp = getRoot()
+        local hum = getHumanoid()
+        if hum then hum.AutoRotate = true end
+        clearYawAlign(hrp)
+    end
+
+    local function applyKeyHoldXZ(dirVec)
+        if dirVec.Magnitude < 0.05 then
+            for i = 1, 4 do
+                local k = KEY_ORDER[i]
+                if State.HeldKeys[k] then State.HeldKeys[k] = false; sendKeyEdge(k, false) end
+            end
+            State.MoveHold = "NONE"
+            return
+        end
+        if UserInputService:GetFocusedTextBox() then return end
+        local cam = workspace.CurrentCamera
+        local lx, lz, rx, rz = 0, -1, 1, 0
+        if cam then
+            local cf = cam.CFrame
+            local lv, rv = cf.LookVector, cf.RightVector
+            local lm, rm = math.sqrt(lv.X * lv.X + lv.Z * lv.Z), math.sqrt(rv.X * rv.X + rv.Z * rv.Z)
+            if lm > 0.05 then lx, lz = lv.X / lm, lv.Z / lm end
+            if rm > 0.05 then rx, rz = rv.X / rm, rv.Z / rm end
+        end
+        local fDot = dirVec.X * lx + dirVec.Z * lz
+        local rDot = dirVec.X * rx + dirVec.Z * rz
+        local w = State.WantKeys
+        w.W, w.S = fDot > 0.30, fDot < -0.30
+        w.D, w.A = rDot > 0.30, rDot < -0.30
+        if w.W and w.S then w.W, w.S = false, false end
+        if w.A and w.D then w.A, w.D = false, false end
+
+        local label = (w.W and "W" or "") .. (w.A and "A" or "") .. (w.S and "S" or "") .. (w.D and "D" or "")
+        if label == "" then label = "NONE" end
+        local now = os.clock()
+        if label == State.MoveHold or (now - State.LastMoveEdgeAt) < Cfg.MoveKeyDebounceSec then return end
+        State.LastMoveEdgeAt = now
+        State.MoveHold = label
+
+        for i = 1, 4 do
+            local k = KEY_ORDER[i]
+            if State.HeldKeys[k] and not w[k] then State.HeldKeys[k] = false; sendKeyEdge(k, false) end
+        end
+        for i = 1, 4 do
+            local k = KEY_ORDER[i]
+            if w[k] and not State.HeldKeys[k] then State.HeldKeys[k] = true; sendKeyEdge(k, true) end
+        end
+    end
+
+    local function pushHumanoidMove()
+        if not Alive or not State.MoveEnabled or Cfg.UseKeyHoldMode then return end
+        if isManualMoveHeld() then
+            State.ManualOverrideUntil = os.clock() + 0.25
+            return
+        end
+        if os.clock() < State.ManualOverrideUntil then return end
+        local hum = getHumanoid()
+        if hum and isPlayerAlive() then
+            if State.DesiredMoveVec.Magnitude > 0.04 then
+                hum:Move(State.DesiredMoveVec, false)
+            elseif State.MoveHold == "ANALOG" then
+                State.MoveHold = "NONE"
+                hum:Move(Vector3.zero, false)
+            end
+        end
+    end
+
+    function Movement.Step(dt)
+        if not State.MoveEnabled then return end
+        local char, hum, hrp = getCharacter(), getHumanoid(), getRoot()
+        local canMove, blkReason = checkPhysicalState(char, hum, hrp)
+        State.MoveBlockReason = blkReason
+
+        if hrp then
+            local v = hrp.AssemblyLinearVelocity
+            State.ActualSpeed = math.sqrt(v.X * v.X + v.Z * v.Z)
+        else
+            State.ActualSpeed = 0
+        end
+
+        if not canMove then
+            State.MovePhase = "BLOCKED_" .. tostring(blkReason)
+            Movement.ReleaseAll()
+            return
+        end
+
+        local mob = State.LockedTarget
+        local mRoot = State.LockedRoot
+        if not mob or not mob.Parent or not mRoot or not mRoot.Parent then
+            State.MovePhase = "WAIT_KRAMPUS"
+            Movement.ReleaseAll()
+            return
+        end
+
+        local pPos, mPos = hrp.Position, mRoot.Position
+        local flatToBoss = Vector3.new(mPos.X - pPos.X, 0, mPos.Z - pPos.Z)
+        local flatDist = flatToBoss.Magnitude
+        local toBoss = (flatDist > 0.05) and (flatToBoss / flatDist) or Vector3.new(0, 0, -1)
+
+        local meleeStopDist = State.TargetRadius + Cfg.MeleeStopPad
+
+        -- FULL DIRETTO VERSO KRAMPUS (nessuna orbita!)
+        if flatDist > meleeStopDist then
+            State.MovePhase = "DIRECT_RUSH"
+            applyFacingAlign(hrp, hum, nil, false)
+
+            -- Sprint continuo mentre corre verso Krampus (se ha stamina)
+            local wantSprint = (flatDist > Cfg.SprintStartDist) and (State.UI.StaminaRatio >= Cfg.SprintMinStamina)
+            setSprintState(wantSprint)
+
+            if Cfg.ExtraWalkSpeed > 0 and hum.WalkSpeed < Cfg.ExtraWalkSpeed then
+                hum.WalkSpeed = Cfg.ExtraWalkSpeed
+            end
+
+            local runDir = avoidStaticWall(hrp, char, mob, toBoss)
+
+            if Cfg.UseKeyHoldMode then
+                State.DesiredMoveVec = Vector3.zero
+                applyKeyHoldXZ(runDir)
+            else
+                State.DesiredMoveVec = runDir
+                State.MoveHold = "ANALOG"
+            end
+
+            if State.ActualSpeed < 1.5 and not isManualMoveHeld() then
+                State.StuckTimer = State.StuckTimer + dt
+                if State.StuckTimer >= Cfg.StuckJumpSec then
+                    State.StuckTimer = 0
+                    hum.Jump = true
+                    State.AvoidSide = -State.AvoidSide
+                end
+            else
+                State.StuckTimer = 0
+            end
+        else
+            -- Dentro raggio melee: fermo dritto su Krampus e full attacco
+            State.MovePhase = "MELEE_LOCKED"
+            State.StuckTimer = 0
+            setSprintState(false)
+            applyFacingAlign(hrp, hum, mPos, true)
+
+            if Cfg.UseKeyHoldMode then
+                applyKeyHoldXZ(Vector3.zero)
+            else
+                State.DesiredMoveVec = Vector3.zero
+            end
+        end
+    end
+
+    function Movement.SetEnabled(enable)
+        State.MoveEnabled = enable
+        pcall(function() RunService:UnbindFromRenderStep(MOVE_RENDER_BIND) end)
+        if State.Conns.MoveHeartbeat then State.Conns.MoveHeartbeat:Disconnect(); State.Conns.MoveHeartbeat = nil end
+        if State.Conns.MoveStepped then State.Conns.MoveStepped:Disconnect(); State.Conns.MoveStepped = nil end
+
+        if not enable then
+            State.MovePhase = "IDLE"
+            Movement.ReleaseAll()
+            return
+        end
+
+        RunService:BindToRenderStep(MOVE_RENDER_BIND, Enum.RenderPriority.Input.Value + 10, pushHumanoidMove)
+        State.Conns.MoveStepped = trackConn(RunService.Stepped:Connect(pushHumanoidMove))
+        State.Conns.MoveHeartbeat = trackConn(RunService.Heartbeat:Connect(function(dt)
+            if not Alive then return end
+            safeRun("Movement", function() Movement.Step(math.clamp(dt, 0.001, 0.05)) end)
+        end))
+    end
+end
+
+-- =====================================================================
+-- [4] KI HEAL CONTROLLER (UNICA SKILL ATTIVA + PAUSA M1)
+-- =====================================================================
+local KiHeal = {}
+do
+    local function tryClickKiHealSlot()
+        local slot = State.UI.KiHealSlot
+        if not slot or not slot:IsA("GuiObject") then return false end
+        local btn = slot:IsA("GuiButton") and slot or slot:FindFirstChildWhichIsA("GuiButton", true)
+        if not btn then return false end
+        if type(firesignal) == "function" then
+            for _, sig in ipairs({ "Activated", "MouseButton1Click" }) do
+                if pcall(firesignal, btn[sig]) then return true end
+            end
+        end
+        return false
+    end
+
+    function KiHeal.ExecuteCast(forceTest)
+        local now = os.clock()
+        if State.KiHealInFlight then return false, "IN_FLIGHT" end
+        if not isPlayerAlive() then return false, "NOT_ALIVE" end
+
+        local hpBeforeRatio = State.UI.HpRatio
+        State.KiHealInFlight = true
+        State.KiHealInFlightUntil = now + 1.5
+        State.LastKiHealAt = now
+        -- Pausa gli attacchi M1 dell'ascia per far passare il cast di KiHeal
+        State.CastLockUntil = math.max(State.CastLockUntil, now + Cfg.KiHealPauseAttackSec)
+
+        local sent = Net.InvokeStaticAsync("CastSkill_RF", "KiHeal", function(ok, res)
+            State.KiHealInFlight = false
+            State.KiHealInFlightUntil = 0
+            local afterNow = os.clock()
+
+            if ok and isServerSuccess(res) then
+                State.KiHealCount = State.KiHealCount + 1
+                State.KiHealNextReadyAt = afterNow + Cfg.KiHealCooldownSec
+                State.KiHealLastResult = string.format("OK (res=%s)", tostring(res))
+                diagLog("KI_HEAL_OK", string.format("HP=%.0f%%->check", hpBeforeRatio * 100))
+            else
+                State.KiHealNextReadyAt = afterNow + 0.90
+                State.KiHealLastResult = string.format("RIFIUTATO ok=%s res=%s", tostring(ok), tostring(res))
+                diagLog("KI_HEAL_REJECT", State.KiHealLastResult)
+                if forceTest and Cfg.KiHealUseClickFallback then
+                    tryClickKiHealSlot()
+                end
+            end
+        end)
+
+        if not sent then
+            State.KiHealInFlight = false
+            State.KiHealInFlightUntil = 0
+            if Cfg.KiHealUseClickFallback and tryClickKiHealSlot() then
+                State.KiHealNextReadyAt = now + Cfg.KiHealCooldownSec
+                State.KiHealLastResult = "SLOT_CLICK_FALLBACK"
+                return true, "CLICK_FALLBACK"
+            end
+            State.KiHealNextReadyAt = now + 1.0
+            State.KiHealLastResult = "REMOTE_NON_TROVATA"
+            return false, "REMOTE_MISSING"
+        end
+        return true, "SENT"
+    end
+
+    function KiHeal.Tick()
+        if not Cfg.KiHealEnabled or not Alive or not isPlayerAlive() then return end
+        local now = os.clock()
+
+        if State.KiHealInFlight then
+            if now >= State.KiHealInFlightUntil then
+                State.KiHealInFlight = false
+                State.KiHealInFlightUntil = 0
+            else
+                return
+            end
+        end
+
+        if State.UI.HpRatio >= Cfg.KiHealHpThreshold then return end
+        if now < State.KiHealNextReadyAt or (now - State.LastKiHealAt) < Cfg.KiHealDebounceSec then return end
+        if State.UI.KiHealOnCd then return end
+
+        KiHeal.ExecuteCast(false)
+    end
+end
+
+-- =====================================================================
+-- [5] AXE CONTROLLER (SOLO EQUIP ASCIA + FULL ATTACCO M1)
+-- =====================================================================
+local Axe = {}
+do
+    local function isAxeEquipped(char)
+        if not char then return false end
+        local sawBool = false
+        for _, attr in ipairs({ "WeaponEquipped", "AxeEquipped", "Equipped" }) do
+            local v = char:GetAttribute(attr)
+            if type(v) == "boolean" then
+                sawBool = true
+                if v == true then return true end
+            end
+        end
+        if char:FindFirstChildWhichIsA("Tool") ~= nil then return true end
+        if sawBool then return false end
+        return false
+    end
+
+    local function pressSlotKeyFallback()
+        if not VirtualInputManager or UserInputService:GetFocusedTextBox() then return false end
+        local kc = Enum.KeyCode[Cfg.AxeSlotKey] or Enum.KeyCode.One
+        pcall(function()
+            VirtualInputManager:SendKeyEvent(true, kc, false, game)
+            task.wait(0.05)
+            VirtualInputManager:SendKeyEvent(false, kc, false, game)
+        end)
+        return true
+    end
+
+    function Axe.TryEquipOnce(onDone)
+        local key = Cfg.AxeUseForcePacket and "EquipForce" or "Equip"
+        local sent = Net.InvokeStaticAsync("WeaponRequest_RF", key, onDone)
+        if not sent and Cfg.AxeUseSlotKeyFallback then
+            pressSlotKeyFallback()
+        end
+        return sent
+    end
+
+    local function swingM1(now, mobDist)
+        if now < State.CastLockUntil or State.KiHealInFlight then return end
+        if mobDist > (State.TargetRadius + Cfg.AxeRangePad) then return end
+        if now < State.NextAttackAt then return end
+
+        State.ComboHits = State.ComboHits + 1
+        if State.ComboHits >= State.ComboTarget then
+            State.ComboHits = 0
+            State.ComboTarget = math.random(5, 8)
+            State.NextAttackAt = now + randRange(0.14, 0.20)
+        else
+            State.NextAttackAt = now + randRange(Cfg.AxeAttackInterval, Cfg.AxeAttackInterval + 0.02)
+        end
+
+        local char = getCharacter()
+        local tool = char and char:FindFirstChildWhichIsA("Tool")
+        if tool then
+            pcall(function() tool:Activate() end)
+        end
+
+        local cam = workspace.CurrentCamera
+        local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+        local cx, cy = vp.X * 0.5, vp.Y * 0.5
+
+        if Cfg.UseVirtualInputManager and VirtualInputManager and not UserInputService:GetFocusedTextBox() then
+            pcall(function()
+                VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, true, game, 1)
+                task.defer(function()
+                    pcall(function() VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, false, game, 1) end)
+                end)
+            end)
+        end
+        if Cfg.UseVirtualUser and VirtualUser then
+            pcall(function()
+                VirtualUser:CaptureController()
+                VirtualUser:ClickButton1(Vector2.new(cx, cy), cam and cam.CFrame or CFrame.new())
+            end)
+        end
+        if Cfg.UseMouse1Click and type(mouse1click) == "function" and not UserInputService:GetFocusedTextBox() then
+            pcall(mouse1click)
+        end
+    end
+
+    function Axe.Tick(mob, mobDist)
+        if not Cfg.AxeEnabled or not mob or not isPlayerAlive() then return end
+        local now = os.clock()
+
+        if State.EquipInFlight and now >= State.EquipInFlightUntil then
+            State.EquipInFlight = false
+            State.EquipInFlightUntil = 0
+        end
+
+        local char = getCharacter()
+        if not isAxeEquipped(char) and not State.AxeEquippedConfirmed then
+            if not State.EquipInFlight and (now - State.LastEquipAttemptAt) >= Cfg.AxeEquipRetrySec and now >= State.CastLockUntil then
+                State.LastEquipAttemptAt = now
+                State.EquipInFlight = true
+                State.EquipInFlightUntil = now + 1.4
+                local sent = Axe.TryEquipOnce(function(ok, res)
+                    State.EquipInFlight = false
+                    State.EquipInFlightUntil = 0
+                    if isAxeEquipped(getCharacter()) or (ok and isServerSuccess(res)) then
+                        State.AxeEquippedConfirmed = true
+                        diagLog("AXE_EQUIPPED", tostring(res))
+                    elseif Cfg.AxeUseSlotKeyFallback then
+                        pressSlotKeyFallback()
+                    end
+                end)
+                if not sent then
+                    State.EquipInFlight = false
+                    State.EquipInFlightUntil = 0
+                end
+            end
+            return
+        end
+
+        swingM1(now, mobDist)
+    end
+end
+
+-- =====================================================================
+-- [6] TARGET LOCK SERVICE (Workspace.Alive.Mobs.WinterKing)
+-- =====================================================================
+local TargetLock = {}
+do
+    local function isIgnoredEntity(inst)
+        for _, key in ipairs({ "Shop", "NPC", "_Setup", "Characters", "XmasTownServices", "Pets", "Summons", "Mounts" }) do
+            if inst:FindFirstAncestor(key) then return true end
+        end
+        if Players:GetPlayerFromCharacter(inst) then return true end
+        for _, attr in ipairs({ "Owner", "Summoner", "OwnerId", "Player" }) do
+            if inst:GetAttribute(attr) ~= nil then return true end
+        end
+        local nl = string.lower(inst.Name)
+        return string.find(nl, "clone", 1, true) ~= nil
+            or string.find(nl, "minion", 1, true) ~= nil
+            or string.find(nl, "decoy", 1, true) ~= nil
+    end
+
+    local function isKrampusModel(inst)
+        local nLower = string.lower(inst.Name)
+        for _, alias in ipairs(Cfg.TargetAliases) do
+            if string.find(nLower, alias, 1, true) then return true end
+        end
+        local hum = inst:FindFirstChildOfClass("Humanoid")
+        if hum then
+            local dLower = string.lower(hum.DisplayName or "")
+            for _, alias in ipairs(Cfg.TargetAliases) do
+                if string.find(dLower, alias, 1, true) then return true end
+            end
+        end
+        return false
+    end
+
+    function TargetLock.Clear()
+        for i = 1, #State.TargetConns do
+            pcall(function() State.TargetConns[i]:Disconnect() end)
+        end
+        table.clear(State.TargetConns)
+        State.LockedTarget = nil
+        State.LockedRoot = nil
+        State.LockedHum = nil
+        State.DeadCheckStreak = 0
+        State.MissingSince = 0
+        State.TargetSpawnAt = 0
+    end
+
+    function TargetLock.Teardown(reason, recordKill)
+        if State.TeardownInProgress then return end
+        State.TeardownInProgress = true
+
+        safeRun("Teardown", function()
+            if recordKill and State.LockedTarget and State.TargetSpawnAt > 0 then
+                local dur = os.clock() - State.TargetSpawnAt
+                if dur > 0.5 and dur < 1200 then
+                    State.KillCount = State.KillCount + 1
+                    State.TotalFightDur = State.TotalFightDur + dur
+                    State.LastFightDur = dur
+                    if not State.BestFightDur or dur < State.BestFightDur then
+                        State.BestFightDur = dur
+                    end
+                end
+            end
+
+            Movement.ReleaseAll()
+            State.AxeEquippedConfirmed = false
+            State.EquipInFlight = false
+            State.ComboHits = 0
+            TargetLock.Clear()
+            diagLog("TEARDOWN", reason)
+        end)
+
+        State.TeardownInProgress = false
+    end
+
+    function TargetLock.GetLocked()
+        local myRoot = getRoot()
+        local mob, root = State.LockedTarget, State.LockedRoot
+        if not myRoot or not mob or not mob.Parent or not root or not root.Parent then
+            return nil, nil, math.huge
+        end
+        if not getMobHealth(mob) then
+            return nil, nil, math.huge
+        end
+        return mob, root, (myRoot.Position - root.Position).Magnitude
+    end
+
+    local function lockOnto(mob, root)
+        if State.LockedTarget ~= nil or State.TeardownInProgress then return end
+        TargetLock.Clear()
+        State.LockedTarget = mob
+        State.LockedRoot = root
+        State.LockedHum = mob:FindFirstChildOfClass("Humanoid")
+        State.TargetRadius = math.clamp(math.max(root.Size.X, root.Size.Z) * 0.55, 2.5, 5.5)
+        State.TargetSpawnAt = os.clock()
+        State.DeadCheckStreak = 0
+        State.MissingSince = 0
+
+        if State.LockedHum then
+            table.insert(State.TargetConns, State.LockedHum.Died:Connect(function()
+                if State.LockedTarget == mob and not getMobHealth(mob) then
+                    State.DeadCheckStreak = State.DeadCheckStreak + 1
+                end
+            end))
+        end
+        diagLog("KRAMPUS_LOCKED", mob.Name)
+    end
+
+    local function searchKrampusIn(container, myChar, myPos, deep)
+        local list = deep and container:GetDescendants() or container:GetChildren()
+        local bestMob, bestRoot, bestScore = nil, nil, -1
+        for _, inst in ipairs(list) do
+            if inst:IsA("Model") and inst ~= myChar and not isIgnoredEntity(inst) and isKrampusModel(inst) then
+                local mRoot = getMobRoot(inst)
+                if mRoot then
+                    local aliveHp, hp, mhp = getMobHealth(inst)
+                    if aliveHp then
+                        local dist = (myPos - mRoot.Position).Magnitude
+                        if dist <= Cfg.MaxSearchDistance then
+                            local sc = math.min(600, (mhp or hp or 0) * 0.002) + math.max(0, Cfg.MaxSearchDistance - dist)
+                            if sc > bestScore then
+                                bestMob, bestRoot, bestScore = inst, mRoot, sc
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        return bestMob, bestRoot
+    end
+
+    function TargetLock.Tick()
+        if State.TeardownInProgress then return end
+        local myRoot, myChar = getRoot(), getCharacter()
+        if not myRoot then return end
+
+        if State.LockedTarget then
+            local mob = State.LockedTarget
+            if not mob.Parent or not State.LockedRoot or not State.LockedRoot.Parent then
+                local reFound = mob.Parent and getMobRoot(mob) or nil
+                if reFound then
+                    State.LockedRoot = reFound
+                    State.MissingSince = 0
+                else
+                    if State.MissingSince == 0 then
+                        State.MissingSince = os.clock()
+                    elseif (os.clock() - State.MissingSince) >= Cfg.DespawnConfirmSec then
+                        TargetLock.Teardown("TARGET_DESPAWN", false)
+                    end
+                end
+                return
+            end
+            State.MissingSince = 0
+            if not getMobHealth(mob) then
+                State.DeadCheckStreak = State.DeadCheckStreak + 1
+                if State.DeadCheckStreak >= Cfg.DeadChecksRequired then
+                    TargetLock.Teardown("TARGET_DEAD", true)
+                end
+            else
+                State.DeadCheckStreak = 0
+            end
+            return
+        end
+
+        local now, myPos = os.clock(), myRoot.Position
+        local foundMob, foundRoot = nil, nil
+        local aliveFolder = workspace:FindFirstChild("Alive")
+        local mobsFolder = aliveFolder and aliveFolder:FindFirstChild("Mobs")
+        if mobsFolder then
+            State.MobFolder = mobsFolder
+            foundMob, foundRoot = searchKrampusIn(mobsFolder, myChar, myPos, false)
+        end
+        if not foundMob and State.MobFolder and State.MobFolder.Parent and State.MobFolder ~= workspace then
+            foundMob, foundRoot = searchKrampusIn(State.MobFolder, myChar, myPos, false)
+        end
+        if not foundMob and (now - State.LastDiscoveryAt) >= Cfg.DiscoveryFallbackInterval then
+            State.LastDiscoveryAt = now
+            foundMob, foundRoot = searchKrampusIn(workspace, myChar, myPos, true)
+            if foundMob and foundMob.Parent and foundMob.Parent ~= workspace then
+                State.MobFolder = foundMob.Parent
+            end
+        end
+        if foundMob and foundRoot then
+            lockOnto(foundMob, foundRoot)
+        end
+    end
+end
+
+-- =====================================================================
+-- [7] CAMERA TRACKER (OPZIONALE) & [8] ECO MODE
+-- =====================================================================
+local CameraTracker = {}
+function CameraTracker.SetActive(enable)
+    pcall(function() RunService:UnbindFromRenderStep(CAM_RENDER_BIND) end)
+    State.LockActive = false
+    if not enable then return end
+
+    RunService:BindToRenderStep(CAM_RENDER_BIND, Enum.RenderPriority.Camera.Value + 1, function(rawDt)
+        safeRun("Camera", function()
+            if not Alive or not Cfg.VisualLockEnabled or not isPlayerAlive() then
+                State.LockActive = false
+                return
+            end
+            local mob, mRoot = TargetLock.GetLocked()
+            local cam = workspace.CurrentCamera
+            if not mob or not mRoot or not cam then
+                State.LockActive = false
+                return
+            end
+            State.LockActive = true
+            local camPos = cam.CFrame.Position
+            local aimPos = Vector3.new(mRoot.Position.X, mRoot.Position.Y + 2.0, mRoot.Position.Z)
+            local dir = aimPos - camPos
+            if dir.Magnitude < 1.5 then return end
+            local dt = math.clamp(rawDt, 0.001, 0.05)
+            local alpha = 1 - math.exp(-Cfg.VisualLockSmooth * dt)
+            local newDir = cam.CFrame.LookVector:Lerp(dir.Unit, alpha).Unit
+            cam.CFrame = CFrame.lookAt(camPos, camPos + newDir)
+        end)
+    end)
+end
+
+local EcoMode = {}
+do
+    local active = false
+    local savedLighting = nil
+    local changedInsts = {}
+    local ecoConns = {}
+    local FX = { ParticleEmitter = true, Trail = true, Beam = true, Fire = true, Smoke = true, Sparkles = true, PostEffect = true }
+
+    local function applyInst(inst)
+        if not active then return end
+        if inst:FindFirstAncestorOfClass("PlayerGui") or inst:FindFirstAncestorOfClass("CoreGui") then return end
+        local char = getCharacter()
+        if char and inst:IsDescendantOf(char) then return end
+        for cls in pairs(FX) do
+            if inst:IsA(cls) then
+                if inst.Enabled then
+                    table.insert(changedInsts, { inst = inst, val = true })
+                    pcall(function() inst.Enabled = false end)
+                end
+                return
+            end
+        end
+    end
+
+    function EcoMode.SetEnabled(enable)
+        if enable == active then return end
+        active = enable
+        for _, c in ipairs(ecoConns) do pcall(function() c:Disconnect() end) end
+        table.clear(ecoConns)
+
+        if enable then
+            savedLighting = { GlobalShadows = Lighting.GlobalShadows, FogEnd = Lighting.FogEnd }
+            pcall(function() Lighting.GlobalShadows = false end)
+            pcall(function() Lighting.FogEnd = 100000 end)
+            table.insert(ecoConns, workspace.DescendantAdded:Connect(applyInst))
+            table.insert(ecoConns, Lighting.DescendantAdded:Connect(applyInst))
+            task.spawn(function()
+                for i, inst in ipairs(workspace:GetDescendants()) do
+                    if not active or not Alive then break end
+                    pcall(applyInst, inst)
+                    if i % 300 == 0 then RunService.Heartbeat:Wait() end
+                end
+            end)
+        else
+            if savedLighting then
+                pcall(function() Lighting.GlobalShadows = savedLighting.GlobalShadows end)
+                pcall(function() Lighting.FogEnd = savedLighting.FogEnd end)
+                savedLighting = nil
+            end
+            for _, rec in ipairs(changedInsts) do
+                if rec.inst and rec.inst.Parent then
+                    pcall(function() rec.inst.Enabled = rec.val end)
+                end
+            end
+            table.clear(changedInsts)
+        end
+    end
+end
+
+-- =====================================================================
+-- LOOP PRINCIPALI
+-- =====================================================================
+task.spawn(function()
+    while Alive do
+        safeRun("TargetLock", TargetLock.Tick)
+        task.wait(0.08)
+    end
+end)
+
+task.spawn(function()
+    while Alive do
+        safeRun("Supervisor", function()
+            UIReader.Tick()
+            KiHeal.Tick()
+            local mob, _, dist = TargetLock.GetLocked()
+            Axe.Tick(mob, dist)
+        end)
+        task.wait(0.06)
+    end
+end)
+
+-- =====================================================================
+-- INTERFACCIA RAYFIELD
+-- =====================================================================
+local MASTER_FLAGS = { "DirectMove", "AutoAxe", "AutoKiHeal", "VisualLock", "AutoAntiAFK" }
+
+MainTab:CreateSection("Stato Krampus V14")
+local TargetLabel   = MainTab:CreateLabel("WinterKing: in attesa...")
+local MoveLabel     = MainTab:CreateLabel("Move=IDLE | Spd=0 | WS=16 | Blk=ok")
+local ResourceLabel = MainTab:CreateLabel("HP=100% (Hum) | Stam=100% | KH=nessuno")
+local StatsLabel    = MainTab:CreateLabel("Kill: 0 | Ultimo: - | Media: - | KiHeal: 0")
+
+local function toggleAll(Value)
+    if State.MasterBusy then return end
+    State.MasterBusy = true
+    State.MasterActive = Value
+
+    task.spawn(function()
+        safeRun("MasterToggle", function()
+            if not Value and State.Ready then
+                TargetLock.Teardown("MASTER_STOP", false)
+            end
+
+            Movement.SetEnabled(Value)
+            Cfg.AxeEnabled = Value
+            Cfg.KiHealEnabled = Value
+            Cfg.VisualLockEnabled = Value
+            CameraTracker.SetActive(Value)
+
+            for _, flag in ipairs(MASTER_FLAGS) do
+                if not Alive then break end
+                local tog = State.Toggles[flag]
+                if tog and tog.CurrentValue ~= Value then
+                    pcall(function() tog:Set(Value) end)
+                    task.wait(0.03)
+                end
+            end
+            diagLog(Value and "MASTER_ON" or "MASTER_OFF")
+            if State.Ready then
+                toast("Krampus V14", Value and "AVVIATO! Corsa diretta + Ascia + KiHeal." or "FERMATO.")
+            end
+        end)
+        State.MasterBusy = false
+    end)
+end
+
+State.Toggles["MasterToggle"] = MainTab:CreateToggle({
+    Name = "AVVIA TUTTO (Corsa Diretta + Full Ascia + KiHeal)",
+    CurrentValue = false,
+    Flag = "MasterToggle",
+    Callback = toggleAll,
+})
+
+pcall(function()
+    MainTab:CreateKeybind({
+        Name = "Tasto rapido AVVIA/FERMA (F6)",
+        CurrentKeybind = "F6",
+        HoldToInteract = false,
+        Flag = "MasterKeybind",
+        Callback = function()
+            local nextVal = not State.MasterActive
+            local m = State.Toggles["MasterToggle"]
+            if m and m.CurrentValue ~= nextVal then
+                local ok = pcall(function() m:Set(nextVal) end)
+                if not ok then toggleAll(nextVal) end
+            else
+                toggleAll(nextVal)
+            end
+        end,
+    })
+end)
+
+MainTab:CreateSection("Moduli")
+State.Toggles["DirectMove"] = MainTab:CreateToggle({ Name = "Movement Diretto (Corsa dritta + Sprint)", CurrentValue = false, Flag = "DirectMove", Callback = function(V) Movement.SetEnabled(V) end })
+State.Toggles["AutoAxe"]    = MainTab:CreateToggle({ Name = "Full Ascia (Auto Equip + M1)", CurrentValue = false, Flag = "AutoAxe", Callback = function(V) Cfg.AxeEnabled = V end })
+State.Toggles["AutoKiHeal"] = MainTab:CreateToggle({ Name = "Auto KiHeal (Multi-Sorgente HP)", CurrentValue = false, Flag = "AutoKiHeal", Callback = function(V) Cfg.KiHealEnabled = V end })
+State.Toggles["VisualLock"] = MainTab:CreateToggle({ Name = "Camera Lock Visivo (Opzionale)", CurrentValue = false, Flag = "VisualLock", Callback = function(V) Cfg.VisualLockEnabled = V; CameraTracker.SetActive(V) end })
+
+-- Impostazioni Tab
+CombatTab:CreateSection("Movement Diretto")
+CombatTab:CreateToggle({ Name = "Usa KeyHold WASD (off = Analogico RenderStepped)", CurrentValue = Cfg.UseKeyHoldMode, Flag = "UseKeyHoldMode", Callback = function(V) Movement.ReleaseAll(); Cfg.UseKeyHoldMode = V end })
+CombatTab:CreateToggle({ Name = "Tieni premuto LeftShift durante Sprint", CurrentValue = Cfg.SprintHoldWithShift, Flag = "SprintHoldWithShift", Callback = function(V) Cfg.SprintHoldWithShift = V end })
+CombatTab:CreateInput({ Name = "Distanza stop melee (pad oltre raggio, default 2.2)", CurrentValue = tostring(Cfg.MeleeStopPad), PlaceholderText = "2.2", RemoveTextAfterFocusLost = false, Flag = "MeleeStopPad", Callback = function(T) local n = tonumber(T); if n and n >= 0 and n <= 12 then Cfg.MeleeStopPad = n end end })
+CombatTab:CreateInput({ Name = "Velocita' extra WalkSpeed (0 = nativa Sprint)", CurrentValue = tostring(Cfg.ExtraWalkSpeed), PlaceholderText = "0", RemoveTextAfterFocusLost = false, Flag = "ExtraWalkSpeed", Callback = function(T) local n = tonumber(T); if n and n >= 0 and n <= 60 then Cfg.ExtraWalkSpeed = n end end })
+
+CombatTab:CreateSection("KiHeal")
+CombatTab:CreateInput({ Name = "Soglia HP % per KiHeal (default 55)", CurrentValue = tostring(math.floor(Cfg.KiHealHpThreshold * 100)), PlaceholderText = "55", RemoveTextAfterFocusLost = false, Flag = "KiHealHpPct", Callback = function(T) local n = tonumber(T); if n and n >= 5 and n <= 95 then Cfg.KiHealHpThreshold = n / 100 end end })
+CombatTab:CreateInput({ Name = "Pausa M1 durante KiHeal (sec, default 0.75)", CurrentValue = tostring(Cfg.KiHealPauseAttackSec), PlaceholderText = "0.75", RemoveTextAfterFocusLost = false, Flag = "KiHealPauseAttackSec", Callback = function(T) local n = tonumber(T); if n and n >= 0.1 and n <= 2.5 then Cfg.KiHealPauseAttackSec = n end end })
+CombatTab:CreateToggle({ Name = "Fallback Click UI su slot KiHeal", CurrentValue = Cfg.KiHealUseClickFallback, Flag = "KiHealClickFallback", Callback = function(V) Cfg.KiHealUseClickFallback = V end })
+
+CombatTab:CreateSection("Ascia & M1")
+CombatTab:CreateToggle({ Name = "Equip Ascia: usa Force=true", CurrentValue = Cfg.AxeUseForcePacket, Flag = "AxeUseForcePacket", Callback = function(V) Cfg.AxeUseForcePacket = V end })
+CombatTab:CreateToggle({ Name = "Equip Ascia: fallback pressione tasto slot", CurrentValue = Cfg.AxeUseSlotKeyFallback, Flag = "AxeUseSlotKeyFallback", Callback = function(V) Cfg.AxeUseSlotKeyFallback = V end })
+CombatTab:CreateInput({ Name = "Tasto slot Ascia (es. One, Two, Three)", CurrentValue = Cfg.AxeSlotKey, PlaceholderText = "One", RemoveTextAfterFocusLost = false, Flag = "AxeSlotKey", Callback = function(T) if T ~= "" then Cfg.AxeSlotKey = trim(T) end end })
+CombatTab:CreateToggle({ Name = "M1: VirtualInputManager", CurrentValue = Cfg.UseVirtualInputManager, Flag = "UseVirtualInputManager", Callback = function(V) Cfg.UseVirtualInputManager = V end })
+CombatTab:CreateToggle({ Name = "M1: VirtualUser", CurrentValue = Cfg.UseVirtualUser, Flag = "UseVirtualUser", Callback = function(V) Cfg.UseVirtualUser = V end })
+CombatTab:CreateToggle({ Name = "M1: mouse1click", CurrentValue = Cfg.UseMouse1Click, Flag = "UseMouse1Click", Callback = function(V) Cfg.UseMouse1Click = V end })
+
+-- Extra Tab
+ExtraTab:CreateSection("Anti-AFK & Risparmio")
+State.Toggles["AutoAntiAFK"] = ExtraTab:CreateToggle({
+    Name = "Anti-AFK",
+    CurrentValue = false,
+    Flag = "AutoAntiAFK",
+    Callback = function(Value)
+        if State.Conns.AfkConn then State.Conns.AfkConn:Disconnect(); State.Conns.AfkConn = nil end
+        if not Value then return end
+        State.Conns.AfkConn = trackConn(LocalPlayer.Idled:Connect(function()
+            pcall(function()
+                if VirtualUser then
+                    local cam = workspace.CurrentCamera
+                    VirtualUser:CaptureController()
+                    VirtualUser:Button2Down(Vector2.zero, cam and cam.CFrame or CFrame.new())
+                    task.wait(0.6)
+                    VirtualUser:Button2Up(Vector2.zero, cam and cam.CFrame or CFrame.new())
+                end
+            end)
+        end))
+    end,
+})
+
+State.Toggles["EcoMode"] = ExtraTab:CreateToggle({
+    Name = "Eco / Riduci Effetti (Reversibile)",
+    CurrentValue = false,
+    Flag = "EcoMode",
+    Callback = function(V) EcoMode.SetEnabled(V) end,
+})
+
+-- Debug Tab
+DebugTab:CreateSection("Test Diretti & Fonti HP")
+local LiveDiagLabel = DebugTab:CreateLabel("In attesa...")
+
+DebugTab:CreateButton({
+    Name = "TEST: lancia KiHeal adesso",
+    Callback = function()
+        local ok, status = KiHeal.ExecuteCast(true)
+        toast("Test KiHeal", tostring(ok) .. " | " .. tostring(status) .. " | " .. State.KiHealLastResult)
+    end,
+})
+
+DebugTab:CreateButton({
+    Name = "TEST: equipaggia Ascia adesso",
+    Callback = function()
+        Axe.TryEquipOnce(function(ok, res)
+            toast("Test Equip Ascia", string.format("ok=%s res=%s", tostring(ok), tostring(res)))
+        end)
+    end,
+})
+
+DebugTab:CreateButton({
+    Name = "Copia Diagnostica Completa (HP + Attributi + HUD + Eventi)",
+    Callback = function()
+        UIReader.Discover()
+        local char = getCharacter()
+        local hum = getHumanoid()
+        local hrp = getRoot()
+        local attrLines = {}
+        if char then
+            for k, v in pairs(char:GetAttributes()) do
+                table.insert(attrLines, string.format("  %s = %s", tostring(k), tostring(v)))
+            end
+        end
+        local pg = LocalPlayer:FindFirstChild("PlayerGui")
+        local hud = pg and pg:FindFirstChild("HUD")
+        local hudLines = {}
+        if hud then
+            for _, d in ipairs(hud:GetDescendants()) do
+                if (d:IsA("TextLabel") and d.Text ~= "") or d:IsA("Frame") then
+                    if #hudLines < 25 then
+                        local extra = d:IsA("TextLabel") and (" [Text=" .. d.Text .. "]") or string.format(" [Abs=%.0fx%.0f]", d.AbsoluteSize.X, d.AbsoluteSize.Y)
+                        table.insert(hudLines, "  " .. d:GetFullName() .. extra)
+                    end
+                end
+            end
+        end
+        local lines = {
+            "=== KRAMPUS V14 DIAGNOSTICA ===",
+            string.format("MovePhase=%s | Spd=%.1f | WS=%.1f | Block=%s",
+                State.MovePhase, State.ActualSpeed, State.WalkSpeed, tostring(State.MoveBlockReason or "none")),
+            string.format("HP=%.0f%% (%s) | %s", State.UI.HpRatio * 100, State.UI.HpSource, State.UI.HpDebugStr),
+            string.format("Anchored=%s | PlatformStand=%s | HumState=%s",
+                tostring(hrp and hrp.Anchored), tostring(hum and hum.PlatformStand), tostring(hum and hum:GetState())),
+            string.format("KiHeal: count=%d | onCd=%s(%.1fs) | last=%s",
+                State.KiHealCount, tostring(State.UI.KiHealOnCd), State.UI.KiHealCdLeft, State.KiHealLastResult),
+            "Character Attributes:",
+            (#attrLines > 0 and table.concat(attrLines, "\n") or "  (nessuno)"),
+            "HUD Snapshot:",
+            (#hudLines > 0 and table.concat(hudLines, "\n") or "  (HUD non trovato)"),
+            "Ultimi Eventi:",
+        }
+        for i = math.max(1, #State.DiagHistory - 12), #State.DiagHistory do
+            table.insert(lines, "  " .. State.DiagHistory[i])
+        end
+        local txt = table.concat(lines, "\n")
+        if type(setclipboard) == "function" then pcall(setclipboard, txt) end
+        print(txt)
+        toast("Debug V14", "Report copiato negli appunti / console F9!")
+    end,
+})
+
+-- Aggiornamento HUD Rayfield
+task.spawn(function()
+    while Alive do
+        safeRun("HUD", function()
+            local mob, _, dist = TargetLock.GetLocked()
+            if mob then
+                local _, hp, mhp = getMobHealth(mob)
+                safeSetLabel(TargetLabel, string.format("WinterKing: %.0f/%.0f | dist=%.1f | CamLock=%s", hp, mhp, dist, tostring(State.LockActive)))
+            else
+                safeSetLabel(TargetLabel, "WinterKing: in attesa... | " .. State.MovePhase)
+            end
+
+            safeSetLabel(MoveLabel, string.format("Move=%s | Spd=%.1f | WS=%.0f | Blk=%s",
+                State.MovePhase, State.ActualSpeed, State.WalkSpeed, tostring(State.MoveBlockReason or "ok")))
+
+            safeSetLabel(ResourceLabel, string.format("HP=%.0f%% (%s) | Stam=%.0f%% | KH=%s",
+                State.UI.HpRatio * 100, State.UI.HpSource, State.UI.StaminaRatio * 100, State.KiHealLastResult))
+
+            local avg = (State.KillCount > 0 and State.TotalFightDur > 0) and (State.TotalFightDur / State.KillCount) or nil
+            safeSetLabel(StatsLabel, string.format("Kill: %d | Ultimo: %s | Media: %s | Migliore: %s | KiHeal: %d",
+                State.KillCount, fmtDur(State.LastFightDur), fmtDur(avg), fmtDur(State.BestFightDur), State.KiHealCount))
+
+            safeSetLabel(LiveDiagLabel, State.UI.HpDebugStr .. " | KH_CD=" .. tostring(State.UI.KiHealOnCd))
+        end)
+        task.wait(0.20)
+    end
+end)
+
+-- Arresto pulito
+local function stopAll()
+    Alive = false
+    State.MasterActive = false
+    Cfg.AxeEnabled = false
+    Cfg.KiHealEnabled = false
+    for key in pairs(State.Running) do
+        State.Running[key] = (State.Running[key] or 0) + 1
+    end
+    pcall(function() Movement.SetEnabled(false) end)
+    pcall(function() CameraTracker.SetActive(false) end)
+    pcall(function() TargetLock.Teardown("EXPLICIT_STOP", false) end)
+    pcall(function() EcoMode.SetEnabled(false) end)
+    for _, conn in ipairs(Janitor) do
+        pcall(function() conn:Disconnect() end)
+    end
+    table.clear(Janitor)
+    for _, tog in pairs(State.Toggles) do
+        pcall(function() tog:Set(false) end)
+    end
+    pcall(function() Rayfield:Destroy() end)
+end
+
+GENV.__KrampusV14 = { Version = "V14", Stop = stopAll }
+GENV.__AutoArma = GENV.__KrampusV14
+
+if HAS_FS then
+    pcall(function() Rayfield:LoadConfiguration() end)
+end
+State.Ready = true
+diagLog("READY")
+print("[Krampus V14] Caricato correttamente.")
+toast("Krampus V14", "Pronto! Corsa diretta + Ascia + KiHeal.")
